@@ -2,13 +2,12 @@
 !requirements.txt
 !LICENSE
 !app.py
+!web
+!web/*
 !src
 !src/*.py
-!src/style.css
 !scripts
 !scripts/*.py
-!.streamlit
-!.streamlit/config.toml
 **/__pycache__/
 **/*.pyc
 **/secrets.toml

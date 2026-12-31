@@ -1,385 +1,765 @@
-"""公开入口固定使用内置仿真数据。本机自用请运行 local_app.py。"""
+"""公开演示入口固定使用内置仿真数据。本机正式自用请运行 python local_app.py。"""
 from __future__ import annotations
 
 import os
 import re
+import secrets
 import sqlite3
 import tempfile
-from dataclasses import replace
+import threading
+import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
+from typing import Any
+from urllib.parse import quote
 from uuid import uuid4
 
-import streamlit as st
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from scripts.generate_samples import samples, seed_demo
-from src import ocr, ui
-from src.auditor import PASS, REJECT, WARN, SENSITIVE, Rules, audit
+from src import models, ocr
+from src.auditor import PASS, REJECT, SENSITIVE, WARN, Result, Rules, audit
 from src.db import Ledger
-from src.exporter import HISTORY, export_a4, export_excel, export_history, export_zip, preview
-from src.models import DEMO_BUYER, DEMO_TAX_ID, ROOT, Source, issue_order, money, parse_date
+from src.exporter import PrintJob, export_a4, export_excel, export_history, export_zip, preview
+from src.models import DEMO_BUYER, DEMO_TAX_ID, ZERO, InvoiceRecord, Source, issue_order, money, parse_date
 from src.parser import parse_invoice
-from src.vision import Vision
+from src.vision import Vision, image_png
 
-state = st.session_state
-XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-EDIT = {"invoice_number": "发票号码", "invoice_date": "开票日期", "buyer_name": "购方名称",
-        "buyer_tax_id": "购方税号", "seller_name": "销方名称", "seller_tax_id": "销方税号",
-        "item_summary": "商品摘要", "amount_excl_tax": "不含税金额", "tax_amount": "税额",
-        "total_amount": "价税合计"}
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+COOKIE_NAME = "invoice_sid"
+CSRF_HEADER = "X-Requested-With"
+CSRF_VALUE = "SmartInvoiceAuditor"
+ALLOWED_EXTS = {".pdf", ".xml", ".ofd", ".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+VIEWABLE_TYPES = {"PDF", "PNG", "JPG", "JPEG", "BMP", "WEBP"}
+MAX_FILES = 100
+MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_BATCH_BYTES = 100 * 1024 * 1024
+MAX_SESSIONS = 128
+SESSION_TTL_SECONDS = 7200
 
-
-def change_batch(files, demo, *, records=None):
-    state.demo = demo
-    state.files = files
-    state.records = records if records is not None else [parse_invoice(f.name, f.data) for f in files]
-    state.batch = datetime.now().strftime("%Y%m%d-") + uuid4().hex[:8]
-    state.snapshot = None
-    state.jobs = {}
-    state.revision = 0
-    for name in ("filter", "edit", "keyword", "demo_search", "zip_selection", "delete_choice", "original"):
-        state.pop(name, None)
-
-
-def demo_db():
-    if "sandbox" not in state:
-        state.sandbox = tempfile.TemporaryDirectory(prefix="invoice-demo-")
-        seed_demo(Ledger(Path(state.sandbox.name) / "demo.db"))
-    return Ledger(Path(state.sandbox.name) / "demo.db")
-
-
-def load_demo(reset=False):
-    if not state.get("demo", False):
-        state.saved_config = {k: state[k] for k in ("company", "taxid", "days", "limit", "words") if k in state}
-    for key in ("company", "taxid", "days", "limit", "words", "allow_ai"):
-        state.pop(key, None)
-    if reset:
-        state.pop("layout_mode", None)
-        db = demo_db()
-        db.clear()
-        seed_demo(db)
-    change_batch(samples(), True)
+EDIT_FIELDS = (
+    "invoice_number",
+    "invoice_date",
+    "buyer_name",
+    "buyer_tax_id",
+    "seller_name",
+    "seller_tax_id",
+    "item_summary",
+    "amount_excl_tax",
+    "tax_amount",
+    "total_amount",
+)
 
 
-def leave_batch():
-    if state.demo:
-        state.update(state.get("saved_config", {}))
-    change_batch([], False)
+def is_public_mode(*, local: bool, host: str) -> bool:
+    """权限仅由入口与服务端绑定决定，客户端无法通过参数或 Cookie 切换。"""
+    return not (
+        local
+        and host in {"127.0.0.1", "::1"}
+        and os.getenv("INVOICE_DEMO_ONLY", "0").strip() == "0"
+    )
 
 
-def remove_one(index):
-    if state.public_mode or state.demo or state.snapshot is not None:
-        return
-    files, records = state.files.copy(), state.records.copy()
-    del files[index], records[index]
-    change_batch(files, False, records=records)
+def _new_batch_id() -> str:
+    return datetime.now().strftime("%Y%m%d-") + uuid4().hex[:8]
 
 
-def sidebar(public):
-    with st.sidebar:
-        ui.brand()
-        st.button("🚀 一键加载内置演示数据", type="primary", width="stretch", on_click=load_demo,
-                  help="重新加载 9 张仿真发票，保留本次会话的演示入库记录。")
-        if state.demo and not public:
-            st.button("返回本地台账", icon=":material/arrow_back:", width="stretch", on_click=leave_batch)
-        locked = state.snapshot is not None
-        if public:
-            ui.section("firm", "仿真企业")
-            company, taxid = DEMO_BUYER, DEMO_TAX_ID
-            st.text(f"{company}\n{taxid}")
+def _money_str(value: Decimal | None) -> str | None:
+    return f"{value:.2f}" if value is not None else None
+
+
+def _content_disposition(filename: str) -> str:
+    return f"attachment; filename*=UTF-8''{quote(filename)}"
+
+
+def _download(data: bytes, filename: str, media_type: str) -> Response:
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": _content_disposition(filename),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@dataclass
+class Session:
+    sid: str
+    public_mode: bool
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    last_active: float = field(default_factory=time.monotonic)
+    demo: bool = False
+    files: list[Source] = field(default_factory=list)
+    records: list[InvoiceRecord] = field(default_factory=list)
+    batch: str = field(default_factory=_new_batch_id)
+    snapshot: list[Result] | None = None
+    jobs: dict[int, PrintJob] = field(default_factory=dict)
+    revision: int = 0
+    layout_mode: int = 2
+    allow_vision: bool = False
+    buyer_name: str = DEMO_BUYER
+    buyer_tax_id: str = DEMO_TAX_ID
+    max_days: int = 90
+    max_total: Decimal = Decimal("2000.00")
+    keywords: tuple[str, ...] = SENSITIVE
+    saved_config: dict[str, Any] = field(default_factory=dict)
+    sandbox: tempfile.TemporaryDirectory | None = None
+
+    def demo_ledger(self) -> Ledger:
+        if self.sandbox is None:
+            self.sandbox = tempfile.TemporaryDirectory(prefix="invoice-demo-")
+            seed_demo(Ledger(Path(self.sandbox.name) / "demo.db"))
+        return Ledger(Path(self.sandbox.name) / "demo.db")
+
+    def active_ledger(self) -> Ledger:
+        if self.public_mode or self.demo:
+            return self.demo_ledger()
+        return Ledger(models.ROOT / "data/invoice_ledger.db")
+
+    def rules(self) -> Rules:
+        if self.public_mode:
+            return Rules(DEMO_BUYER, DEMO_TAX_ID, self.max_days, self.max_total, self.keywords)
+        return Rules(self.buyer_name, self.buyer_tax_id, self.max_days, self.max_total, self.keywords)
+
+    def change_batch(self, files: list[Source], demo: bool, *, records: list[InvoiceRecord] | None = None) -> None:
+        self.demo = demo
+        self.files = files
+        self.records = records if records is not None else [parse_invoice(f.name, f.data) for f in files]
+        self.batch = _new_batch_id()
+        self.snapshot = None
+        self.jobs = {}
+        self.revision = 0
+
+    def load_demo(self, *, reset: bool = False) -> None:
+        if not self.demo and not self.public_mode:
+            self.saved_config = {
+                "buyer_name": self.buyer_name,
+                "buyer_tax_id": self.buyer_tax_id,
+                "max_days": self.max_days,
+                "max_total": self.max_total,
+                "keywords": self.keywords,
+                "allow_vision": self.allow_vision,
+            }
+        self.buyer_name = DEMO_BUYER
+        self.buyer_tax_id = DEMO_TAX_ID
+        self.max_days = 90
+        self.max_total = Decimal("2000.00")
+        self.keywords = SENSITIVE
+        self.allow_vision = False
+        if reset:
+            self.layout_mode = 2
+            db = self.demo_ledger()
+            db.clear()
+            seed_demo(db)
         else:
-            ui.section("firm", "企业信息")
-            company = st.text_input("企业标准抬头", DEMO_BUYER, key="company", disabled=locked)
-            taxid = st.text_input("纳税人识别号", DEMO_TAX_ID, key="taxid", disabled=locked)
-        ui.section("rule", "审核规则")
-        days = st.slider("超期天数", 0, 365, 90, key="days", disabled=locked)
-        if public:
-            cap = st.slider("单笔金额上限（元）", 100, 5000, 2000, 100, key="limit", disabled=locked)
-            selected = st.pills("敏感词", SENSITIVE, selection_mode="multi", default=list(SENSITIVE),
-                                key="words", disabled=locked)
-            keywords = tuple(word for word in SENSITIVE if word in selected)
-        else:
-            cap = st.text_input("单笔金额上限（元）", "2000.00", key="limit", disabled=locked)
-            words = st.text_area("敏感词（逗号分隔）", "，".join(SENSITIVE), height=86, key="words", disabled=locked)
-            keywords = tuple(dict.fromkeys(w.strip() for w in re.split("[,，、\n]", words) if w.strip()))
-        ui.section("print", "A4 拼版模式")
-        mode = st.segmented_control("每页张数", [2, 4], default=2, format_func=lambda m: f"{m} 合 1",
-                                    key="layout_mode", label_visibility="collapsed", width="stretch") or 2
-        vision = Vision.from_env() if not public and not state.demo else None
-        if vision and vision.ready:
-            enabled = st.checkbox("改用视觉 API，允许发送扫描件或图片", key="allow_ai", disabled=bool(state.files))
-            st.caption("开启后，本批图片与扫描件将发给所配置的服务商。请先确认数据授权。")
-            if not enabled:
-                vision = None
-        elif public:
-            st.html('<div class="privacy">本次会话有独立的临时台账。演示不接收上传文件，也不调用视觉模型。</div>')
-        if not public and not (vision and vision.ready):
-            vision = None
-            if ocr.available():
-                st.html('<div class="privacy">已启用本地 OCR。图片和扫描件在本机识别，XML、OFD 和文本 PDF 直接提取原始字段。</div>')
-            else:
-                st.caption("原生解析已启用。扫描件可人工补录，安装 requirements-local.txt 可启用本地 OCR。")
-        try:
-            rules = Rules(company, taxid, days, money(cap), keywords)
-        except ValueError as exc:
-            st.error(str(exc))
-            st.stop()
-        return rules, mode, vision
+            self.demo_ledger()
+        self.change_batch(samples(), True)
 
-
-def uploader(vision):
-    if state.public_mode or state.demo or state.snapshot is not None:
-        return
-    uploads = st.file_uploader("批量导入发票", type=["pdf", "xml", "ofd", "png", "jpg", "jpeg", "bmp", "webp"],
-                               accept_multiple_files=True, label_visibility="collapsed", key="upload-" + state.batch)
-    if uploads:
-        size = sum(len(f.data) for f in state.files) + sum(f.size for f in uploads)
-        if len(uploads) + len(state.files) > 100 or size > 100 * 1024**2:
-            st.error("单批最多 100 个文件、合计 100 MB，请分批上传。")
+    def leave_batch(self) -> None:
+        if self.public_mode:
             return
-        progress = st.progress(0, text="准备识别…")
-        sources, records = state.files.copy(), state.records.copy()
-        for i, f in enumerate(uploads, 1):
-            progress.progress((i - 1) * 100 // len(uploads), text=f"正在识别第 {i} / {len(uploads)} 份发票")
-            source = Source(f.name, f.getvalue())
-            sources.append(source)
-            records.append(parse_invoice(source.name, source.data, vision))
-        progress.progress(100, text="正在审核…")
-        change_batch(sources, False, records=records)
-        st.rerun()
+        if self.demo and self.saved_config:
+            self.buyer_name = self.saved_config.get("buyer_name", DEMO_BUYER)
+            self.buyer_tax_id = self.saved_config.get("buyer_tax_id", DEMO_TAX_ID)
+            self.max_days = self.saved_config.get("max_days", 90)
+            self.max_total = self.saved_config.get("max_total", Decimal("2000.00"))
+            self.keywords = self.saved_config.get("keywords", SENSITIVE)
+            self.allow_vision = self.saved_config.get("allow_vision", False)
+        self.change_batch([], False)
 
-
-def editor(indexed):
-    st.caption("双击单元格修改。日期填 YYYY-MM-DD，金额精确到分，票号和税号按文本录入。横向滚动可查看全部字段。")
-    rows = []
-    for i, x in indexed:
-        r = x.record
-        values = {label: str(v) if (v := getattr(r, k)) is not None else "" for k, label in EDIT.items()}
-        rows.append({"文件": r.file_name, **values, "已核对": False})
-    with st.form("revise"):
-        edited = st.data_editor(rows, column_config={
-            **{label: st.column_config.TextColumn(width=190 if "号" in label or "名称" in label else 120)
-               for label in EDIT.values()},
-            "文件": st.column_config.TextColumn(pinned=True, width=165),
-            "已核对": st.column_config.CheckboxColumn(help="确认已对照原件核对 OCR、视觉识别或多页结果")},
-            column_order=["文件", "已核对", *EDIT.values()], disabled=["文件"], hide_index=True,
-            key=f"editor-{state.batch}-{state.revision}-{state['filter']}", width="stretch")
-        if st.form_submit_button("保存修改并重新审核", icon=":material/refresh:", type="primary"):
-            for (idx, result), old, new in zip(indexed, rows, edited, strict=True):
-                if new == old:
-                    continue
-                values = {k: new[label] or "" for k, label in EDIT.items()}
-                values["invoice_date"] = parse_date(values["invoice_date"])
-                for field in ("amount_excl_tax", "tax_amount", "total_amount"):
-                    values[field] = money(values[field])
-                confirm = result.record.needs_confirmation and not new["已核对"]
-                changed = any(new[label] != old[label] for label in EDIT.values())
-                state.records[idx] = replace(result.record, **values,
-                                             parse_method="人工" if changed else result.record.parse_method,
-                                             notice=result.record.notice if confirm else "",
-                                             needs_confirmation=confirm)
-            state.revision += 1
-            state.jobs = {}
-            st.rerun()
-
-
-def batch_details(results, public):
-    left, right = st.columns([4, 1], vertical_alignment="center")
-    with left:
-        ui.heading("审核明细", "演示批次" if state.demo else f"批次 {state.batch}")
-    if not public:
-        right.button("退出演示" if state.demo else "新建批次", on_click=leave_batch, width="stretch",
-                     help="清空当前工作区，不删除历史台账。")
-    else:
-        right.button("重置演示", on_click=load_demo, args=(True,), icon=":material/restart_alt:", width="stretch")
-    if state.snapshot is not None:
-        st.success(f"批次 {state.batch} 已入库。下方保留入库时的审核结果，仍可导出。")
-    left, right = st.columns([4, 1], vertical_alignment="center")
-    labels = {"全部": "全部", PASS: "通过", WARN: "需复核", REJECT: "驳回"}
-    status = left.segmented_control("筛选状态", list(labels), default="全部", key="filter",
-                                    format_func=lambda x: f"{labels[x]}  {sum(x == '全部' or v.status == x for v in results)}",
-                                    label_visibility="collapsed") or "全部"
-    editing = not public and state.snapshot is None and right.toggle("编辑字段", key="edit")
-    indexed = [(i, results[i]) for i in issue_order(state.records) if status in ("全部", results[i].status)]
-    if not indexed:
-        st.info("当前筛选条件下没有发票。")
-    else:
-        if editing:
-            editor(indexed)
-        else:
-            ui.table(indexed)
-        if any(x.record.needs_confirmation for _, x in indexed):
-            st.caption("识别结果需核对。请对照下方原件，在「编辑字段」中勾选相应发票的「已核对」并保存。")
-        with st.expander("核对发票原件与识别结果", icon=":material/find_in_page:", expanded=bool(editing)):
-            choices = {i: f"{i+1:02d}  {x.record.file_name}" for i, x in indexed}
-            index = st.selectbox("选择票据", list(choices), format_func=choices.get, key="original")
-            r = state.records[index]
-            if r.notice:
-                st.info(r.notice)
-            viewable = r.file_type in ("PNG", "JPG", "JPEG", "BMP", "WEBP", "PDF")
-            left, right = st.columns([2, 3]) if viewable else (st.container(), None)
-            left.text("\n".join(f"{label}　{getattr(r, k) if getattr(r, k) is not None else '—'}"
-                                for k, label in EDIT.items()))
-            if right is not None:
-                try:
-                    src = state.files[index]
-                    if r.file_type == "PDF":
-                        right.image(preview(src.data), width="stretch")
-                    else:
-                        from src.vision import image_png
-                        right.image(image_png(src.data, 1600), width="stretch")
-                except Exception:
-                    right.caption("原件预览不可用，请在本机核对源文件。")
-            if not public and not state.demo and state.snapshot is None and not editing:
-                left.button("从批次移除此票", icon=":material/remove_circle_outline:", on_click=remove_one,
-                            args=(index,), help="仅移出当前批次，不删除磁盘上的原文件。")
-            if r.raw_text_snippet:
-                st.code(r.raw_text_snippet, language=None, wrap_lines=True)
-    return editing
-
-
-def print_job(mode):
-    if mode not in state.jobs:
-        ordered = [state.files[i] for i in issue_order(state.records)]
-        state.jobs = {mode: export_a4(ordered, mode)}
-    return state.jobs[mode]
-
-
-def exports(results, ledger, mode):
-    job = print_job(mode)
-    passed = [x.record for x in results if x.status == PASS]
-    ui.heading("归档与入库", "按整个批次处理，不受上方筛选影响")
-    only = st.radio("ZIP 归档范围", ["仅打包通过项", "全部打包"], key="zip_selection", horizontal=True,
-                    label_visibility="collapsed") == "仅打包通过项"
-    b, c = st.columns(2)
-    b.download_button("ZIP 发票归档包", export_zip(results, state.files, only), "发票归档包.zip",
-                      "application/zip", width="stretch", disabled=only and not passed, on_click="ignore",
-                      icon=":material/folder_zip:")
-    c.download_button("A4 拼版 PDF", job.pdf, "A4拼版打印.pdf", "application/pdf", width="stretch",
-                      disabled=not job.pdf, on_click="ignore", icon=":material/print:")
-    st.caption(f"Excel 汇总全部票据，A4 包含所有可打印的 PDF 和图片。仅通过的 {len(passed)} 张可入库。")
-    if job.skipped:
-        st.warning("以下原件未能完整拼版：" + "、".join(job.skipped))
-    if st.button("✅ 将通过审核的发票写入历史查重库", type="primary", width="stretch",
-                 disabled=not passed or state.snapshot is not None):
-        try:
-            ledger.insert_many(passed, state.batch)
-        except sqlite3.IntegrityError:
-            st.error("历史库刚刚发生变化，本次写入已全部回滚。请刷新并重新审核。")
-        else:
-            state.snapshot = results
-            st.rerun()
-
-
-def printing(mode):
-    job = print_job(mode)
-    if not job.pdf:
-        ui.empty("暂无可打印的发票", "上传 PDF、PNG 或 JPG 后，这里会展示实际拼版效果。", "print")
-        return
-    left, right = st.columns([3, 1], vertical_alignment="center")
-    with left:
-        ui.heading("A4 拼版预览", f"{mode} 合 1　·　{job.slots} 个原始页面　·　共 {job.pages} 页")
-    right.download_button("下载打印稿", job.pdf, "A4拼版打印.pdf", "application/pdf", icon=":material/download:",
-                          width="stretch", key="preview_dl", on_click="ignore")
-    page = st.selectbox("预览页码", range(job.pages), format_func=lambda i: f"第 {i+1} 页 / 共 {job.pages} 页",
-                        key=f"print_page_{state.batch}_{mode}")
-    st.caption("XML 和 OFD 仅参与审核及归档。打印时请选择 A4 纸、实际大小，按浅灰虚线裁切。")
-    if job.skipped:
-        st.warning("未完整拼版：" + "、".join(job.skipped))
-    st.image(preview(job.pdf, page), width=800)
-
-
-def history(db, public):
-    ui.heading("历史查重台账", "独立演示库" if state.demo else "本机 SQLite")
-    left, right = st.columns([3, 1], vertical_alignment="bottom")
-    if public:
-        choices = {"": "全部演示记录"}
-        choices.update({r["invoice_number"]: f"{r['seller_name']} · {r['invoice_number']}" for r in db.search()})
-        keyword = left.selectbox("按销方与票号筛选", list(choices), format_func=choices.get, key="demo_search")
-        if keyword not in choices:
-            keyword = ""
-    else:
-        keyword = left.text_input("发票号或销方", key="keyword", placeholder="输入部分票号或公司名称")
-    rows = sorted(db.search(keyword.strip()), key=lambda row: row["invoice_date"], reverse=True)
-    right.download_button("导出检索结果", export_history(rows), "历史查重台账.xlsx", XLSX,
-                          width="stretch", disabled=not rows, on_click="ignore", icon=":material/download:")
-    if rows:
-        st.dataframe([{label: row[key] for key, label in HISTORY.items()} for row in rows],
-                     width="stretch", hide_index=True)
-        if not public:
-            delete_record(rows, db)
-    else:
-        st.info("暂无匹配记录。" if keyword else "历史台账为空，通过审核并写入后即可在这里查询。")
-    st.button("一键重置演示数据", on_click=load_demo, args=(True,), icon=":material/restart_alt:",
-              help="切换到演示批次并恢复一条预置历史。正式台账始终保留。")
-
-
-def delete_record(rows, db):
-    with st.expander("删除单条记录", icon=":material/delete_outline:"):
-        options = {r["invoice_number"]: r["seller_name"] for r in rows}
-        number = st.selectbox("选择票号", list(options), format_func=lambda n: f"{n} · {options[n]}",
-                              key="delete_choice")
-        sure = st.checkbox("确认永久删除此条记录", key="confirm_" + number + str(state.demo))
-        if st.button("删除所选记录", disabled=not sure):
-            db.delete(number)
-            st.rerun()
-
-
-def main(*, local=False):
-    st.set_page_config(page_title="数电发票智能审核 · 票审工作台", page_icon="🧾", layout="wide",
-                       initial_sidebar_state="expanded")
-    # 权限只由入口和服务端配置决定，不能通过 URL、表单或旧会话切换。
-    public = not (local and st.get_option("server.address") in {"127.0.0.1", "::1"}
-                  and os.getenv("INVOICE_DEMO_ONLY", "0").strip() == "0")
-    if state.get("public_mode") != public:
-        state.clear()
-        state.public_mode = public
-    if public:
-        if not state.get("demo") or not state.get("records"):
-            load_demo()
+    def ensure_ready(self) -> None:
+        if self.public_mode and (not self.demo or not self.records):
+            self.load_demo(reset=False)
             print("Demo session started: built-in samples, temporary SQLite, uploads off, vision off.",
                   flush=True)
-        db = demo_db()
-    else:
-        if "records" not in state:
-            change_batch([], False)
-        db = demo_db() if state.demo else Ledger(ROOT / "data/invoice_ledger.db")
-    ui.styles()
-    rules, mode, vision = sidebar(public)
-    results = state.snapshot or audit(state.records, rules, db)
-    title, excel = st.columns([4, 1], vertical_alignment="center")
-    with title:
-        ui.mast(state.demo, bool(vision), public=public)
-    blocked = not results or bool(state.get("edit"))
-    excel.download_button("导出 Excel 台账", b"" if blocked else export_excel(results),
-                          "报销审核汇总台账.xlsx", XLSX, type="primary", width="stretch",
-                          icon=":material/download:", on_click="ignore", disabled=blocked,
-                          help="保存修改并关闭编辑后导出" if state.get("edit") else
-                               "按开票日从新到旧导出整个批次，含异常清单和销方汇总")
-    first_tab = "批量智能审核" if public else "批量上传与智能审核"
-    work, print_tab, past = st.tabs([f":material/fact_check: {first_tab}",
-                                     ":material/print: A4 拼版打印预览", ":material/database: 历史查重台账库"])
-    with work:
-        ui.metrics(results)
-        if public and not results:
-            st.error("演示数据暂时不可用，请重新加载演示。")
-        elif not results:
-            ui.heading("批量导入发票", "每个文件一张发票，支持图片及扫描 PDF")
-            uploader(vision)
-            ui.outputs()
-        else:
-            if not public and not state.demo and state.snapshot is None and not state.get("edit"):
-                with st.expander("继续添加发票", icon=":material/add_circle_outline:"):
-                    uploader(vision)
-            if not batch_details(results, public):
-                exports(results, db, mode)
-            else:
-                st.info("保存后关闭编辑模式，即可导出与入库。")
-    with print_tab:
-        printing(mode)
-    with past:
-        history(db, public)
 
+    def results(self) -> list[Result]:
+        self.ensure_ready()
+        if self.snapshot is not None:
+            return self.snapshot
+        return audit(self.records, self.rules(), self.active_ledger())
+
+    def print_job(self, mode: int | None = None) -> PrintJob:
+        target = mode if mode in (2, 4) else self.layout_mode
+        if target not in self.jobs:
+            ordered = [self.files[i] for i in issue_order(self.records)]
+            self.jobs[target] = export_a4(ordered, target)
+        return self.jobs[target]
+
+    def cleanup(self) -> None:
+        if self.sandbox is not None:
+            try:
+                self.sandbox.cleanup()
+            except Exception:
+                pass
+            self.sandbox = None
+
+
+class SessionManager:
+    def __init__(self, public_mode: bool):
+        self.public_mode = public_mode
+        self._lock = threading.Lock()
+        self._sessions: dict[str, Session] = {}
+
+    def _evict_locked(self, now: float) -> None:
+        expired = [sid for sid, s in self._sessions.items() if now - s.last_active > SESSION_TTL_SECONDS]
+        for sid in expired:
+            self._sessions.pop(sid).cleanup()
+        while len(self._sessions) >= MAX_SESSIONS:
+            oldest = min(self._sessions.values(), key=lambda s: s.last_active)
+            self._sessions.pop(oldest.sid).cleanup()
+
+    def get_or_create(self, sid: str | None) -> tuple[Session, bool]:
+        now = time.monotonic()
+        with self._lock:
+            if sid and sid in self._sessions:
+                session = self._sessions[sid]
+                session.last_active = now
+                return session, False
+            self._evict_locked(now)
+            new_sid = secrets.token_urlsafe(24)
+            session = Session(sid=new_sid, public_mode=self.public_mode, last_active=now)
+            self._sessions[new_sid] = session
+            return session, True
+
+    def close_all(self) -> None:
+        with self._lock:
+            for session in self._sessions.values():
+                session.cleanup()
+            self._sessions.clear()
+
+
+class RulesUpdate(BaseModel):
+    buyer_name: str | None = None
+    buyer_tax_id: str | None = None
+    max_days: int | None = None
+    max_total: str | int | None = None
+    keywords: list[str] | str | None = None
+    layout_mode: int | None = None
+    allow_vision: bool | None = None
+
+
+class RecordUpdate(BaseModel):
+    invoice_number: str = ""
+    invoice_date: str = ""
+    buyer_name: str = ""
+    buyer_tax_id: str = ""
+    seller_name: str = ""
+    seller_tax_id: str = ""
+    item_summary: str = ""
+    amount_excl_tax: str = ""
+    tax_amount: str = ""
+    total_amount: str = ""
+    confirmed: bool = False
+
+
+class DemoLoadRequest(BaseModel):
+    reset: bool = False
+
+
+def _status_code(status: str) -> str:
+    return status.split()[0]
+
+
+def _status_label(status: str) -> str:
+    parts = status.split(maxsplit=1)
+    return parts[1] if len(parts) > 1 else status
+
+
+def _serialize_state(session: Session) -> dict[str, Any]:
+    results = session.results()
+    db = session.active_ledger()
+    ledger_rows = sorted(db.search(), key=lambda r: (r["imported_at"], r["invoice_date"]), reverse=True)
+    order = issue_order(session.records)
+
+    pass_count = warn_count = reject_count = missing_count = 0
+    total_sum = pass_sum = warn_sum = reject_sum = ZERO
+
+    items = []
+    for idx in order:
+        res = results[idx]
+        r = res.record
+        code = _status_code(res.status)
+        if code == "PASS":
+            pass_count += 1
+        elif code == "WARN":
+            warn_count += 1
+        else:
+            reject_count += 1
+        if r.total_amount is None:
+            missing_count += 1
+        else:
+            total_sum += r.total_amount
+            if code == "PASS":
+                pass_sum += r.total_amount
+            elif code == "WARN":
+                warn_sum += r.total_amount
+            else:
+                reject_sum += r.total_amount
+
+        reasons = res.reasons.copy()
+        if r.notice and r.notice not in reasons:
+            reasons.insert(0, r.notice)
+
+        items.append({
+            "index": idx,
+            "display_index": idx + 1,
+            "file_name": r.file_name,
+            "file_type": r.file_type,
+            "parse_method": r.parse_method,
+            "invoice_number": r.invoice_number,
+            "invoice_date": r.invoice_date.isoformat() if r.invoice_date else "",
+            "buyer_name": r.buyer_name,
+            "buyer_tax_id": r.buyer_tax_id,
+            "seller_name": r.seller_name,
+            "seller_tax_id": r.seller_tax_id,
+            "item_summary": r.item_summary,
+            "amount_excl_tax": _money_str(r.amount_excl_tax),
+            "tax_amount": _money_str(r.tax_amount),
+            "total_amount": _money_str(r.total_amount),
+            "raw_text_snippet": r.raw_text_snippet,
+            "notice": r.notice,
+            "needs_confirmation": r.needs_confirmation,
+            "viewable": r.file_type in VIEWABLE_TYPES,
+            "status": code,
+            "status_label": _status_label(res.status),
+            "reasons": reasons,
+        })
+
+    vision_ready = False
+    ocr_ready = False
+    if not session.public_mode:
+        if not session.demo:
+            vision = Vision.from_env()
+            vision_ready = vision.ready
+        ocr_ready = ocr.available()
+
+    job = session.print_job(session.layout_mode)
+    rules = session.rules()
+
+    return {
+        "public_mode": session.public_mode,
+        "demo": session.demo,
+        "batch": session.batch,
+        "locked": session.snapshot is not None,
+        "revision": session.revision,
+        "layout_mode": session.layout_mode,
+        "capabilities": {
+            "can_upload": not session.public_mode and not session.demo and session.snapshot is None,
+            "can_edit": not session.public_mode and session.snapshot is None,
+            "can_remove": not session.public_mode and not session.demo and session.snapshot is None,
+            "can_leave_demo": not session.public_mode and session.demo,
+            "can_delete_ledger": not session.public_mode,
+            "ocr_available": ocr_ready,
+            "vision_configured": vision_ready,
+            "allow_vision": session.allow_vision if vision_ready else False,
+        },
+        "rules": {
+            "buyer_name": rules.buyer_name,
+            "buyer_tax_id": rules.buyer_tax_id,
+            "max_days": rules.max_days,
+            "max_total": f"{rules.max_total:.2f}",
+            "keywords": list(rules.keywords),
+            "sensitive_options": list(SENSITIVE),
+        },
+        "summary": {
+            "total_count": len(results),
+            "pass_count": pass_count,
+            "warn_count": warn_count,
+            "reject_count": reject_count,
+            "missing_amount_count": missing_count,
+            "total_amount": f"{total_sum:.2f}",
+            "pass_amount": f"{pass_sum:.2f}",
+            "warn_amount": f"{warn_sum:.2f}",
+            "reject_amount": f"{reject_sum:.2f}",
+        },
+        "records": items,
+        "a4": {
+            "mode": session.layout_mode,
+            "pages": job.pages,
+            "slots": job.slots,
+            "skipped": job.skipped,
+        },
+        "ledger_count": len(ledger_rows),
+        "recent_ledger": ledger_rows[:5],
+    }
+
+
+def _check_csrf(request: Request) -> None:
+    if request.headers.get(CSRF_HEADER) != CSRF_VALUE:
+        raise HTTPException(status_code=403, detail="缺少必要的同源安全请求头")
+
+
+def create_app(*, local: bool = False, host: str = "0.0.0.0") -> FastAPI:
+    public = is_public_mode(local=local, host=host)
+    manager = SessionManager(public_mode=public)
+    web_dir = Path(__file__).resolve().parent / "web"
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        manager.close_all()
+
+    api = FastAPI(title="数电发票智能审核工作台", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    api.state.public_mode = public
+    api.state.sessions = manager
+
+    if web_dir.is_dir():
+        api.mount("/static", StaticFiles(directory=web_dir), name="static")
+
+    def get_session(request: Request) -> tuple[Session, bool]:
+        session, is_new = manager.get_or_create(request.cookies.get(COOKIE_NAME))
+        return session, is_new
+
+    def attach_cookie(response: Response, session: Session, is_new: bool) -> Response:
+        if is_new:
+            response.set_cookie(
+                key=COOKIE_NAME,
+                value=session.sid,
+                httponly=True,
+                samesite="lax",
+                path="/",
+            )
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @api.get("/")
+    def index():
+        return FileResponse(web_dir / "index.html", headers={"Cache-Control": "no-store"})
+
+    @api.get("/api/health")
+    def health():
+        return JSONResponse({"status": "ok", "public_mode": public}, headers={"Cache-Control": "no-store"})
+
+    @api.get("/api/state")
+    def state_endpoint(request: Request):
+        session, is_new = get_session(request)
+        with session.lock:
+            payload = _serialize_state(session)
+        return attach_cookie(JSONResponse(payload), session, is_new)
+
+    @api.post("/api/demo/load")
+    def load_demo_endpoint(request: Request, body: DemoLoadRequest | None = None):
+        _check_csrf(request)
+        session, is_new = get_session(request)
+        reset = bool(body.reset) if body else False
+        with session.lock:
+            session.load_demo(reset=reset)
+            payload = _serialize_state(session)
+        return attach_cookie(JSONResponse(payload), session, is_new)
+
+    @api.post("/api/demo/leave")
+    def leave_demo_endpoint(request: Request):
+        _check_csrf(request)
+        if public:
+            raise HTTPException(status_code=403, detail="公开演示模式不能切换到本地台账")
+        session, is_new = get_session(request)
+        with session.lock:
+            session.leave_batch()
+            payload = _serialize_state(session)
+        return attach_cookie(JSONResponse(payload), session, is_new)
+
+    @api.put("/api/rules")
+    def update_rules_endpoint(request: Request, body: RulesUpdate):
+        _check_csrf(request)
+        session, is_new = get_session(request)
+        with session.lock:
+            session.ensure_ready()
+            if session.snapshot is not None:
+                if body.layout_mode in (2, 4):
+                    session.layout_mode = body.layout_mode
+                    return attach_cookie(JSONResponse(_serialize_state(session)), session, is_new)
+                raise HTTPException(status_code=400, detail="当前批次已入库锁定，无法修改审核规则")
+
+            if body.layout_mode is not None:
+                if body.layout_mode not in (2, 4):
+                    raise HTTPException(status_code=400, detail="A4 拼版仅支持 2 合 1 或 4 合 1")
+                session.layout_mode = body.layout_mode
+
+            buyer = DEMO_BUYER if public else (body.buyer_name if body.buyer_name is not None else session.buyer_name)
+            tax_id = DEMO_TAX_ID if public else (body.buyer_tax_id if body.buyer_tax_id is not None else session.buyer_tax_id)
+            days = session.max_days if body.max_days is None else body.max_days
+            if public and not (0 <= days <= 365):
+                raise HTTPException(status_code=400, detail="超期天数须在 0 到 365 之间")
+
+            if body.max_total is None:
+                cap = session.max_total
+            else:
+                cap = money(body.max_total)
+                if cap is None:
+                    raise HTTPException(status_code=400, detail="请检查金额上限格式，金额精确到分")
+                if public and not (Decimal("100.00") <= cap <= Decimal("5000.00")):
+                    raise HTTPException(status_code=400, detail="演示模式金额上限须在 100 至 5000 元之间")
+
+            if body.keywords is None:
+                keywords = session.keywords
+            elif isinstance(body.keywords, str):
+                parsed = tuple(dict.fromkeys(w.strip() for w in re.split(r"[,，、\n]", body.keywords) if w.strip()))
+                keywords = tuple(w for w in SENSITIVE if w in parsed) if public else parsed
+            else:
+                parsed = tuple(dict.fromkeys(w.strip() for w in body.keywords if isinstance(w, str) and w.strip()))
+                keywords = tuple(w for w in SENSITIVE if w in parsed) if public else parsed
+
+            try:
+                Rules(buyer, tax_id, days, cap, keywords)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            session.buyer_name = buyer
+            session.buyer_tax_id = tax_id
+            session.max_days = days
+            session.max_total = cap
+            session.keywords = keywords
+
+            if not public and body.allow_vision is not None:
+                if session.files:
+                    raise HTTPException(status_code=400, detail="已有待审发票时不可切换视觉接口，请新建批次后再调整")
+                session.allow_vision = bool(body.allow_vision)
+
+            payload = _serialize_state(session)
+        return attach_cookie(JSONResponse(payload), session, is_new)
+
+    @api.post("/api/batch/upload")
+    async def upload_endpoint(request: Request, files: list[UploadFile] = File(...)):
+        _check_csrf(request)
+        if public:
+            raise HTTPException(status_code=403, detail="公开演示模式不支持上传真实发票")
+        session, is_new = get_session(request)
+        raw_uploads: list[tuple[str, bytes]] = []
+        for f in files:
+            name = Path(f.filename or "未命名发票").name
+            ext = Path(name).suffix.lower()
+            if ext not in ALLOWED_EXTS:
+                raise HTTPException(status_code=400, detail=f"不支持的文件类型：{name}")
+            data = await f.read()
+            if len(data) > MAX_FILE_BYTES:
+                raise HTTPException(status_code=400, detail=f"单份文件超过 20 MB 上限：{name}")
+            raw_uploads.append((name, data))
+
+        with session.lock:
+            if session.demo:
+                raise HTTPException(status_code=403, detail="演示批次不支持上传，请先返回本地台账")
+            if session.snapshot is not None:
+                raise HTTPException(status_code=400, detail="当前批次已入库锁定，请先新建批次")
+            total_count = len(session.files) + len(raw_uploads)
+            total_bytes = sum(len(s.data) for s in session.files) + sum(len(d) for _, d in raw_uploads)
+            if total_count > MAX_FILES or total_bytes > MAX_BATCH_BYTES:
+                raise HTTPException(status_code=400, detail="单批最多 100 个文件、合计 100 MB，请分批上传。")
+
+            vision = Vision.from_env() if session.allow_vision else None
+            if vision and not vision.ready:
+                vision = None
+
+            sources = session.files.copy()
+            records = session.records.copy()
+            for name, data in raw_uploads:
+                src = Source(name, data)
+                sources.append(src)
+                records.append(parse_invoice(src.name, src.data, vision))
+            session.change_batch(sources, False, records=records)
+            payload = _serialize_state(session)
+        return attach_cookie(JSONResponse(payload), session, is_new)
+
+    @api.put("/api/batch/records/{index}")
+    def edit_record_endpoint(request: Request, index: int, body: RecordUpdate):
+        _check_csrf(request)
+        if public:
+            raise HTTPException(status_code=403, detail="公开演示模式不支持编辑字段")
+        session, is_new = get_session(request)
+        with session.lock:
+            if session.snapshot is not None:
+                raise HTTPException(status_code=400, detail="当前批次已入库锁定，无法修改字段")
+            if not (0 <= index < len(session.records)):
+                raise HTTPException(status_code=404, detail="发票索引不存在")
+            old = session.records[index]
+            values: dict[str, Any] = {k: getattr(body, k).strip() for k in EDIT_FIELDS}
+            values["invoice_date"] = parse_date(values["invoice_date"])
+            for field_name in ("amount_excl_tax", "tax_amount", "total_amount"):
+                values[field_name] = money(values[field_name])
+
+            changed = any(getattr(old, k) != values[k] for k in EDIT_FIELDS)
+            still_confirm = old.needs_confirmation and not body.confirmed
+            session.records[index] = replace(
+                old,
+                **values,
+                parse_method="人工" if changed else old.parse_method,
+                notice=old.notice if still_confirm else "",
+                needs_confirmation=still_confirm,
+            )
+            session.revision += 1
+            session.jobs = {}
+            payload = _serialize_state(session)
+        return attach_cookie(JSONResponse(payload), session, is_new)
+
+    @api.delete("/api/batch/records/{index}")
+    def remove_record_endpoint(request: Request, index: int):
+        _check_csrf(request)
+        if public:
+            raise HTTPException(status_code=403, detail="公开演示模式不支持移除发票")
+        session, is_new = get_session(request)
+        with session.lock:
+            if session.demo or session.snapshot is not None:
+                raise HTTPException(status_code=400, detail="当前状态不可移除票据")
+            if not (0 <= index < len(session.records)):
+                raise HTTPException(status_code=404, detail="发票索引不存在")
+            files = session.files.copy()
+            records = session.records.copy()
+            del files[index], records[index]
+            session.change_batch(files, False, records=records)
+            payload = _serialize_state(session)
+        return attach_cookie(JSONResponse(payload), session, is_new)
+
+    @api.post("/api/batch/commit")
+    def commit_batch_endpoint(request: Request):
+        _check_csrf(request)
+        session, is_new = get_session(request)
+        with session.lock:
+            if session.snapshot is not None:
+                raise HTTPException(status_code=400, detail="当前批次已入库，请勿重复写入")
+            results = session.results()
+            passed = [x.record for x in results if x.status == PASS]
+            if not passed:
+                raise HTTPException(status_code=400, detail="当前批次没有审核通过的发票可写入历史库")
+            try:
+                session.active_ledger().insert_many(passed, session.batch)
+            except sqlite3.IntegrityError as exc:
+                raise HTTPException(status_code=409, detail="历史库刚刚发生变化，本次写入已全部回滚。请刷新并重新审核。") from exc
+            session.snapshot = results
+            payload = _serialize_state(session)
+        return attach_cookie(JSONResponse(payload), session, is_new)
+
+    @api.get("/api/batch/preview/{index}")
+    def original_preview_endpoint(request: Request, index: int):
+        session, is_new = get_session(request)
+        with session.lock:
+            session.ensure_ready()
+            if not (0 <= index < len(session.records)):
+                raise HTTPException(status_code=404, detail="发票不存在")
+            record = session.records[index]
+            src = session.files[index]
+            if record.file_type not in VIEWABLE_TYPES:
+                raise HTTPException(status_code=404, detail="当前格式无图像层预览")
+            try:
+                png = preview(src.data) if record.file_type == "PDF" else image_png(src.data, 1600)
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail="原件预览渲染失败") from exc
+        return attach_cookie(Response(content=png, media_type="image/png"), session, is_new)
+
+    @api.get("/api/a4/preview")
+    def a4_preview_endpoint(request: Request, mode: int = 2, page: int = 0):
+        if mode not in (2, 4):
+            raise HTTPException(status_code=400, detail="仅支持 2 合 1 或 4 合 1")
+        session, is_new = get_session(request)
+        with session.lock:
+            session.ensure_ready()
+            job = session.print_job(mode)
+            if not job.pdf or not (0 <= page < job.pages):
+                raise HTTPException(status_code=404, detail="暂无可预览的拼版页面")
+            png = preview(job.pdf, page)
+        return attach_cookie(Response(content=png, media_type="image/png"), session, is_new)
+
+    @api.get("/api/ledger")
+    def ledger_list_endpoint(request: Request, keyword: str = ""):
+        session, is_new = get_session(request)
+        with session.lock:
+            session.ensure_ready()
+            db = session.active_ledger()
+            all_rows = db.search()
+            if public:
+                valid_keys = {r["invoice_number"] for r in all_rows}
+                clean_kw = keyword.strip() if keyword.strip() in valid_keys else ""
+            else:
+                clean_kw = keyword.strip()
+            rows = sorted(db.search(clean_kw), key=lambda r: r["invoice_date"], reverse=True)
+            total = sum((Decimal(r["total_amount"]) for r in rows), ZERO)
+            payload = {
+                "demo": session.demo,
+                "public_mode": public,
+                "rows": rows,
+                "total_amount": f"{total:.2f}",
+                "choices": [
+                    {"invoice_number": r["invoice_number"], "label": f"{r['seller_name']} · {r['invoice_number']}"}
+                    for r in all_rows
+                ],
+            }
+        return attach_cookie(JSONResponse(payload), session, is_new)
+
+    @api.delete("/api/ledger/{invoice_number}")
+    def ledger_delete_endpoint(request: Request, invoice_number: str):
+        _check_csrf(request)
+        if public:
+            raise HTTPException(status_code=403, detail="公开演示模式不支持删除历史台账")
+        session, is_new = get_session(request)
+        with session.lock:
+            deleted = session.active_ledger().delete(invoice_number)
+            if not deleted:
+                raise HTTPException(status_code=404, detail="未找到指定票号记录")
+            payload = _serialize_state(session)
+        return attach_cookie(JSONResponse(payload), session, is_new)
+
+    @api.get("/api/export/excel")
+    def export_excel_endpoint(request: Request):
+        session, is_new = get_session(request)
+        with session.lock:
+            results = session.results()
+            if not results:
+                raise HTTPException(status_code=400, detail="当前批次为空，无法导出")
+            data = export_excel(results)
+        return attach_cookie(_download(data, "报销审核汇总台账.xlsx", XLSX_MIME), session, is_new)
+
+    @api.get("/api/export/zip")
+    def export_zip_endpoint(request: Request, only_pass: bool = True):
+        session, is_new = get_session(request)
+        with session.lock:
+            results = session.results()
+            if not results or (only_pass and not any(x.status == PASS for x in results)):
+                raise HTTPException(status_code=400, detail="当前范围没有可打包的发票")
+            data = export_zip(results, session.files, only_pass)
+        return attach_cookie(_download(data, "发票归档包.zip", "application/zip"), session, is_new)
+
+    @api.get("/api/export/a4")
+    def export_a4_endpoint(request: Request, mode: int | None = None):
+        session, is_new = get_session(request)
+        with session.lock:
+            session.ensure_ready()
+            target = mode if mode in (2, 4) else session.layout_mode
+            job = session.print_job(target)
+            if not job.pdf:
+                raise HTTPException(status_code=400, detail="当前批次没有可打印的 PDF 或图片")
+            data = job.pdf
+        return attach_cookie(_download(data, "A4拼版打印.pdf", "application/pdf"), session, is_new)
+
+    @api.get("/api/export/history")
+    def export_history_endpoint(request: Request, keyword: str = ""):
+        session, is_new = get_session(request)
+        with session.lock:
+            session.ensure_ready()
+            db = session.active_ledger()
+            if public:
+                valid = {r["invoice_number"] for r in db.search()}
+                clean_kw = keyword.strip() if keyword.strip() in valid else ""
+            else:
+                clean_kw = keyword.strip()
+            rows = sorted(db.search(clean_kw), key=lambda r: r["invoice_date"], reverse=True)
+            if not rows:
+                raise HTTPException(status_code=400, detail="暂无可导出的历史记录")
+            data = export_history(rows)
+        return attach_cookie(_download(data, "历史查重台账.xlsx", XLSX_MIME), session, is_new)
+
+    return api
+
+
+app = create_app(local=False)
 
 if __name__ == "__main__":
-    main()
+    import uvicorn
+
+    port = int(os.getenv("PORT", "8501"))
+    uvicorn.run(app, host="0.0.0.0", port=port)

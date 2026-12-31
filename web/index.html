@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>数电发票智能审核 · 票审工作台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="erp-root" data-tone="blue" class="erp-root">
+    <!-- 唯一顶栏：42px 纯直角通栏品牌条 -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" id="btn-toggle-sidebar" class="top-icon-btn" title="展开 / 收起左侧模块导航" aria-label="切换导航栏">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>
+          </svg>
+        </button>
+        <button type="button" id="btn-brand-home" class="brand-btn" title="返回我的工作台">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="18" height="18"/><line x1="7" y1="9" x2="17" y2="9"/><line x1="7" y1="14" x2="13" y2="14"/>
+          </svg>
+          <span class="brand-title">数电票审工作台</span>
+        </button>
+        <span id="mode-badge" class="mode-badge">加载中</span>
+      </div>
+
+      <div class="topbar-right">
+        <span id="top-entity" class="top-entity"></span>
+        <span class="top-sep">|</span>
+        <button type="button" id="btn-toggle-tone" class="top-action-btn" title="切换顶栏配色：经典财务蓝 / 极简炭黑">顶栏：财务蓝 ⇄ 炭黑</button>
+        <button type="button" id="btn-load-demo" class="top-action-btn hidden">加载演示数据</button>
+        <button type="button" id="btn-leave-demo" class="top-action-btn hidden">返回本地台账</button>
+        <button type="button" id="btn-reset-demo" class="top-action-btn hidden">重置演示</button>
+      </div>
+    </header>
+
+    <!-- 主体：左侧唯一模块导航 + 右侧纯白通透主工作区 -->
+    <div class="erp-body">
+      <div id="side-backdrop" class="backdrop hidden"></div>
+
+      <aside id="erp-sidebar" class="sidebar" aria-label="功能模块导航">
+        <div class="sidebar-nav">
+          <button type="button" data-side="hub" class="side-row active">
+            <span class="side-label">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/>
+                <rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/>
+              </svg>
+              <span>我的工作台</span>
+            </span>
+          </button>
+
+          <div class="side-group">
+            <button type="button" data-side="audit" class="side-row">
+              <span class="side-label">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path d="M5 3h14v18H5z"/><path d="M9 8h6M9 12h6M9 16h4"/>
+                </svg>
+                <span>票据审核</span>
+              </span>
+              <span class="side-caret">⌄</span>
+            </button>
+            <button type="button" data-jump="audit:ALL" class="side-sub">
+              <span>批量智能审核</span>
+              <span id="side-cnt-all" class="mono">0</span>
+            </button>
+            <button type="button" data-jump="audit:REJECT" class="side-sub">
+              <span>驳回票据清单</span>
+              <span id="side-cnt-rej" class="mono txt-reject">0</span>
+            </button>
+            <button type="button" data-jump="audit:WARN" class="side-sub">
+              <span>需复核票据</span>
+              <span id="side-cnt-warn" class="mono txt-warn">0</span>
+            </button>
+            <button type="button" id="side-upload-entry" data-jump="upload" class="side-sub hidden">
+              <span>批量导入 / OCR</span>
+            </button>
+          </div>
+
+          <div class="side-group">
+            <button type="button" data-side="print" class="side-row">
+              <span class="side-label">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path d="M6 9V3h12v6"/><path d="M6 18H3V9h18v9h-3"/><rect x="6" y="14" width="12" height="7"/>
+                </svg>
+                <span>打印与归档</span>
+              </span>
+              <span class="side-caret">⌄</span>
+            </button>
+            <button type="button" data-jump="print:2" class="side-sub"><span>A4 双拼预览</span></button>
+            <button type="button" data-jump="print:4" class="side-sub"><span>A4 四拼预览</span></button>
+          </div>
+
+          <div class="side-group">
+            <button type="button" data-side="ledger" class="side-row">
+              <span class="side-label">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <rect x="3" y="4" width="18" height="16"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="9" y1="10" x2="9" y2="20"/>
+                </svg>
+                <span>历史查重台账</span>
+              </span>
+              <span id="side-cnt-ledger" class="mono side-count">0</span>
+            </button>
+          </div>
+
+          <div class="side-group">
+            <button type="button" data-side="rules" class="side-row">
+              <span class="side-label">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path d="M4 7h6m4 0h6M4 17h10m4 0h2"/><rect x="10" y="5" width="4" height="4"/><rect x="14" y="15" width="4" height="4"/>
+                </svg>
+                <span>企业与规则</span>
+              </span>
+              <span class="side-caret">›</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="sidebar-footer" class="sidebar-footer"></div>
+      </aside>
+
+      <!-- 主工作区 -->
+      <main class="main-stage">
+        <!-- 视图 1：我的工作台（全宽双栏均衡布局） -->
+        <section id="view-hub" class="view-hub">
+          <div class="hub-main">
+            <div id="hub-kpi-grid" class="hub-kpi-grid"></div>
+
+            <div class="hub-directory">
+              <div class="hub-section">
+                <div class="hub-section-title">
+                  <span>票据审核工作台</span>
+                  <span class="hub-section-hint">原件解析、确定性规则核验与异常定位</span>
+                </div>
+                <div class="hub-links-grid">
+                  <button type="button" data-jump="audit:ALL" class="hub-link">
+                    <span>批量智能审核</span><span class="star">★</span><span id="hub-c-all" class="mono muted">(0)</span>
+                  </button>
+                  <button type="button" id="hub-upload-link" data-jump="upload" class="hub-link hidden">
+                    <span>批量导入与本地 OCR</span>
+                  </button>
+                  <button type="button" data-jump="audit:REJECT" class="hub-link">
+                    <span>驳回票据处理</span><span id="hub-c-rej" class="mono txt-reject">(0)</span>
+                  </button>
+                  <button type="button" data-jump="audit:WARN" class="hub-link">
+                    <span>需复核票据核查</span><span id="hub-c-warn" class="mono txt-warn">(0)</span>
+                  </button>
+                  <button type="button" data-jump="audit:PASS" class="hub-link">
+                    <span>审核通过可报销清单</span><span id="hub-c-pass" class="mono muted">(0)</span>
+                  </button>
+                  <button type="button" id="hub-demo-link" data-act="load-demo" class="hub-link hidden">
+                    <span>加载内置仿真样例</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="hub-section">
+                <div class="hub-section-title">
+                  <span>打印与归档导出</span>
+                  <span class="hub-section-hint">A4 自动拼版、标准命名打包与 Excel 汇总台账</span>
+                </div>
+                <div class="hub-links-grid">
+                  <button type="button" data-jump="print:2" class="hub-link">
+                    <span>A4 拼版打印（2 合 1）</span><span class="star">★</span>
+                  </button>
+                  <button type="button" data-jump="print:4" class="hub-link">
+                    <span>A4 拼版打印（4 合 1）</span>
+                  </button>
+                  <button type="button" data-act="excel" class="hub-link">
+                    <span>导出 Excel 审核台账</span><span class="star">★</span>
+                  </button>
+                  <button type="button" data-act="zip-pass" class="hub-link">
+                    <span>下载 ZIP 归档包（仅通过项）</span>
+                  </button>
+                  <button type="button" data-act="zip-all" class="hub-link">
+                    <span>下载 ZIP 归档包（全批次）</span>
+                  </button>
+                  <button type="button" data-act="commit" class="hub-link">
+                    <span>通过项写入历史查重库</span><span id="hub-c-commit" class="mono muted"></span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="hub-section">
+                <div class="hub-section-title">
+                  <span>历史台账与基础规则</span>
+                  <span class="hub-section-hint">SQLite 查重底库查询与企业审核口径管理</span>
+                </div>
+                <div class="hub-links-grid">
+                  <button type="button" data-jump="ledger" class="hub-link">
+                    <span>历史报销查重查询</span><span class="star">★</span><span id="hub-c-ledger" class="mono muted">(0)</span>
+                  </button>
+                  <button type="button" data-act="ledger-excel" class="hub-link">
+                    <span>导出历史查重台账</span>
+                  </button>
+                  <button type="button" data-jump="rules" class="hub-link">
+                    <span>企业标准抬头与税号</span>
+                  </button>
+                  <button type="button" data-jump="rules" class="hub-link">
+                    <span>超期天数与单笔限额</span><span id="hub-c-cap" class="mono muted"></span>
+                  </button>
+                  <button type="button" data-jump="rules" class="hub-link">
+                    <span>敏感消费类目词库</span><span id="hub-c-words" class="mono muted"></span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 底部异常速览表 -->
+            <div class="hub-bottom">
+              <div class="hub-bottom-head">
+                <div class="hub-bottom-title">
+                  <span id="hub-anom-title">当前批次异常待处理速览</span>
+                  <span id="hub-anom-sub" class="muted"></span>
+                </div>
+                <button type="button" data-jump="audit:ALL" class="link-btn">查看全部批次明细 →</button>
+              </div>
+              <div id="hub-anom-wrap" class="table-box"></div>
+            </div>
+          </div>
+
+          <!-- 右侧固定辅助实况栏 -->
+          <aside class="hub-aside">
+            <div class="aside-block aside-white">
+              <div class="aside-head">
+                <span class="aside-title">快捷作业入口</span>
+                <span id="hub-batch-id" class="mono muted"></span>
+              </div>
+              <button type="button" data-jump="audit:ALL" class="btn-solid btn-full btn-tall">进入批量智能审核明细 →</button>
+              <div id="hub-dropzone" class="dropzone hidden">
+                <div class="drop-title">拖拽数电发票至此快速导入</div>
+                <div class="drop-hint">支持 PDF / XML / OFD / PNG / JPG / WebP · 单份 ≤ 20 MB · 单批 ≤ 100 份</div>
+                <div class="drop-actions">
+                  <button type="button" id="hub-pick-btn" class="btn-flat">选择本地文件</button>
+                  <button type="button" data-act="load-demo" class="btn-flat">体验仿真样例</button>
+                </div>
+              </div>
+              <div id="hub-demo-notice" class="notice-box hidden"></div>
+            </div>
+
+            <div class="aside-block">
+              <div class="aside-head">
+                <span class="aside-title">当前核算主体与生效口径</span>
+                <button type="button" data-jump="rules" class="link-btn">调整口径 →</button>
+              </div>
+              <div id="hub-rule-kv" class="kv-box"></div>
+            </div>
+
+            <div class="aside-block aside-grow">
+              <div class="aside-head">
+                <span class="aside-title">最近入库查重记录</span>
+                <button type="button" data-jump="ledger" class="link-btn">全部台账 →</button>
+              </div>
+              <div id="hub-recent-ledger" class="kv-box"></div>
+              <div id="hub-engine-box" class="engine-box"></div>
+            </div>
+          </aside>
+        </section>
+
+        <!-- 视图 2：批量智能审核（右侧常驻固定分栏，0px 挤压抖动） -->
+        <section id="view-audit" class="view-panel hidden">
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <span class="toolbar-title">批量智能审核</span>
+              <span class="toolbar-sep">|</span>
+              <button type="button" id="btn-toggle-upload" class="btn-flat hidden">+ 导入发票</button>
+              <button type="button" id="btn-new-batch" class="btn-flat hidden">新建批次</button>
+              <button type="button" id="btn-export-excel" class="btn-flat">导出 Excel</button>
+              <div class="inline-combo">
+                <select id="zip-scope" class="ctrl-select" aria-label="ZIP 归档范围">
+                  <option value="1">ZIP：仅通过项</option>
+                  <option value="0">ZIP：全批次</option>
+                </select>
+                <button type="button" id="btn-dl-zip" class="btn-flat">下载 ZIP</button>
+              </div>
+              <button type="button" id="btn-goto-print" class="btn-flat">A4 拼版</button>
+              <button type="button" id="btn-commit" class="btn-solid">写入历史库</button>
+            </div>
+            <div class="toolbar-group">
+              <input id="search-input" type="text" class="ctrl-input" placeholder="检索销方、发票号、商品…" />
+            </div>
+          </div>
+
+          <div id="locked-banner" class="info-banner banner-pass hidden"></div>
+
+          <div id="upload-bar" class="upload-bar hidden">
+            <div id="audit-dropzone" class="upload-drop-inner">
+              <div>
+                <div class="upload-title">拖拽发票文件到此区域，或点击右侧按钮选择本地文件</div>
+                <div class="upload-sub">PDF、XML、OFD、PNG、JPG、JPEG、BMP、WebP · 单份 ≤ 20 MB，单批 ≤ 100 份 / 100 MB</div>
+              </div>
+              <div class="toolbar-group">
+                <button type="button" id="btn-pick-files" class="btn-solid">选择本地发票</button>
+                <button type="button" id="btn-close-upload" class="btn-flat">收起</button>
+              </div>
+            </div>
+            <div id="upload-progress" class="upload-progress hidden">正在解析与识别上传的发票，请稍候…</div>
+          </div>
+
+          <div class="filter-bar">
+            <div id="filter-tabs" class="filter-tabs">
+              <button type="button" data-filter="ALL" class="flt-tab active">全部 <span class="mono" data-cnt="ALL">0</span></button>
+              <button type="button" data-filter="REJECT" class="flt-tab">驳回 <span class="mono txt-reject" data-cnt="REJECT">0</span></button>
+              <button type="button" data-filter="WARN" class="flt-tab">需复核 <span class="mono txt-warn" data-cnt="WARN">0</span></button>
+              <button type="button" data-filter="PASS" class="flt-tab">通过 <span class="mono" data-cnt="PASS">0</span></button>
+            </div>
+            <div id="inline-kpi" class="inline-kpi"></div>
+          </div>
+
+          <div class="split-body">
+            <div class="split-table-wrap">
+              <table class="erp-table">
+                <thead>
+                  <tr>
+                    <th class="col-idx">序</th>
+                    <th class="col-file">文件 / 识别来源</th>
+                    <th class="col-status">审核状态</th>
+                    <th class="col-seller">销方名称 / 发票号码</th>
+                    <th class="col-net text-right">不含税 / 税额</th>
+                    <th class="col-total text-right">价税合计</th>
+                    <th class="col-reason">审核说明</th>
+                  </tr>
+                </thead>
+                <tbody id="invoice-tbody"></tbody>
+              </table>
+            </div>
+
+            <div id="insp-backdrop" class="backdrop insp-backdrop hidden"></div>
+            <aside id="inspector-panel" class="inspector-panel">
+              <div class="inspector-head">
+                <div class="inspector-head-text">
+                  <div id="insp-title" class="insp-title">原件对照核对</div>
+                  <div id="insp-sub" class="mono insp-sub"></div>
+                </div>
+                <div class="inspector-head-btns">
+                  <button type="button" id="insp-edit-toggle" class="btn-flat btn-xs hidden">编辑字段</button>
+                  <button type="button" id="insp-prev" class="btn-flat btn-xs" title="上一张（快捷键 ↑）">↑</button>
+                  <button type="button" id="insp-next" class="btn-flat btn-xs" title="下一张（快捷键 ↓）">↓</button>
+                  <button type="button" id="insp-close-mobile" class="btn-flat btn-xs mobile-only" title="关闭">✕</button>
+                </div>
+              </div>
+              <div id="insp-body" class="inspector-body"></div>
+            </aside>
+          </div>
+
+          <div class="statusbar">
+            <span id="audit-foot-left">支持键盘 ↑ / ↓ 逐票核对原件 · 仅审核通过项可写入历史库</span>
+            <span id="audit-foot-right" class="mono"></span>
+          </div>
+        </section>
+
+        <!-- 视图 3：A4 拼版打印 -->
+        <section id="view-print" class="view-panel hidden">
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <span class="toolbar-title">A4 拼版打印</span>
+              <span class="toolbar-sep">|</span>
+              <button type="button" data-a4="2" class="a4-btn btn-flat">2 合 1（双拼）</button>
+              <button type="button" data-a4="4" class="a4-btn btn-flat">4 合 1（四拼）</button>
+              <select id="print-page-select" class="ctrl-select" aria-label="预览页码"></select>
+              <button type="button" id="btn-print-dl" class="btn-solid">下载 A4 拼版 PDF</button>
+            </div>
+            <span id="print-meta" class="mono muted"></span>
+          </div>
+          <div id="print-skipped" class="info-banner banner-warn hidden"></div>
+          <div class="print-stage">
+            <div class="print-hint">XML 和 OFD 仅参与审核与 ZIP 归档。打印时请选择 A4 纸、实际大小，按浅灰虚线裁切。</div>
+            <div id="print-sheet-wrap" class="print-sheet-wrap"></div>
+          </div>
+        </section>
+
+        <!-- 视图 4：历史查重台账 -->
+        <section id="view-ledger" class="view-panel hidden">
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <span class="toolbar-title">历史查重台账</span>
+              <span class="toolbar-sep">|</span>
+              <input id="ledger-search" type="text" class="ctrl-input hidden" placeholder="按发票号码或销方名称检索…" />
+              <select id="ledger-demo-select" class="ctrl-select hidden" aria-label="按销方与票号筛选"></select>
+              <button type="button" id="btn-ledger-export" class="btn-flat">导出检索台账 (.xlsx)</button>
+              <button type="button" id="btn-ledger-reset-demo" class="btn-flat">重置演示数据</button>
+            </div>
+            <span id="ledger-stats" class="mono muted"></span>
+          </div>
+          <div class="ledger-table-wrap">
+            <table class="erp-table">
+              <thead>
+                <tr>
+                  <th>发票号码</th>
+                  <th>开票日期</th>
+                  <th>销方名称</th>
+                  <th class="text-right">价税合计</th>
+                  <th>原文件名</th>
+                  <th>入库批次</th>
+                  <th>入库时间</th>
+                  <th id="ledger-act-th" class="col-act hidden">操作</th>
+                </tr>
+              </thead>
+              <tbody id="ledger-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 视图 5：企业与审核规则 -->
+        <section id="view-rules" class="view-panel hidden">
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <span class="toolbar-title">企业与审核规则</span>
+              <span class="toolbar-sep">|</span>
+              <button type="button" id="rule-apply" class="btn-solid">保存口径并重新审核</button>
+              <button type="button" id="rule-default" class="btn-flat">恢复默认口径</button>
+            </div>
+            <span id="rule-status-hint" class="muted">保存后实时重算当前批次全部发票</span>
+          </div>
+
+          <div class="rules-stage">
+            <div class="rules-section">
+              <div class="hub-section-title">
+                <span>核算主体信息（精确比对）</span>
+                <span id="rule-entity-hint" class="hub-section-hint">抬头与税号精确比对，含空格与全半角括号校验</span>
+              </div>
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label for="rule-buyer">企业标准抬头</label>
+                  <input id="rule-buyer" type="text" class="ctrl-input-full" />
+                </div>
+                <div class="field-group">
+                  <label for="rule-taxid">纳税人识别号</label>
+                  <input id="rule-taxid" type="text" class="ctrl-input-full mono" />
+                </div>
+              </div>
+            </div>
+
+            <div class="rules-section">
+              <div class="hub-section-title">
+                <span>风控预警阈值与敏感消费词库</span>
+                <span id="rule-threshold-hint" class="hub-section-hint">命中以下条件将标记为需人工复核</span>
+              </div>
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label for="rule-days">超期天数上限（0 - 365 天）</label>
+                  <input id="rule-days" type="number" min="0" max="365" class="ctrl-input-full mono" />
+                </div>
+                <div class="field-group">
+                  <label for="rule-cap">单笔金额上限（元）</label>
+                  <input id="rule-cap" type="text" class="ctrl-input-full mono" />
+                </div>
+              </div>
+
+              <div id="rule-words-text-wrap" class="field-group">
+                <label for="rule-words">敏感消费关键词（逗号、顿号或换行分隔）</label>
+                <textarea id="rule-words" rows="3" class="ctrl-textarea"></textarea>
+              </div>
+
+              <div id="rule-words-checks-wrap" class="field-group hidden">
+                <label>敏感消费类目（勾选生效）</label>
+                <div id="rule-words-checks" class="check-grid"></div>
+              </div>
+            </div>
+
+            <div class="rules-section">
+              <div class="hub-section-title">
+                <span>拼版与识别引擎</span>
+                <span class="hub-section-hint">本机默认离线解析，未主动授权不外发任何文件</span>
+              </div>
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label for="rule-layout">默认 A4 拼版模式</label>
+                  <select id="rule-layout" class="ctrl-select-full">
+                    <option value="2">2 合 1（双拼）</option>
+                    <option value="4">4 合 1（四拼）</option>
+                  </select>
+                </div>
+                <div id="rule-vision-wrap" class="field-group hidden">
+                  <label>视觉接口授权（可选）</label>
+                  <label class="inline-check">
+                    <input id="rule-vision" type="checkbox" />
+                    <span>改用视觉 API，允许发送扫描件或图片</span>
+                  </label>
+                  <div class="field-note">开启后，本批图片与扫描件将发给已配置的模型服务商。已有待审文件时不可切换。</div>
+                </div>
+              </div>
+              <div id="rule-privacy-box" class="notice-box"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- 隐藏的原生文件选择器 -->
+  <input id="file-input" type="file" multiple accept=".pdf,.xml,.ofd,.png,.jpg,.jpeg,.bmp,.webp" class="hidden" />
+
+  <!-- 0px 原件高清大图查看器 -->
+  <div id="lightbox" class="modal-backdrop hidden">
+    <div class="lightbox-dialog">
+      <div class="modal-head">
+        <span id="lightbox-title" class="modal-title">原件大图预览</span>
+        <button type="button" id="lightbox-close" class="btn-flat btn-xs">关闭 (Esc)</button>
+      </div>
+      <div class="lightbox-body">
+        <img id="lightbox-img" alt="发票原件高清预览" />
+      </div>
+    </div>
+  </div>
+
+  <!-- 0px 确认弹窗（删除历史记录 / 移除票据） -->
+  <div id="confirm-modal" class="modal-backdrop hidden">
+    <div class="confirm-dialog">
+      <div class="modal-head">
+        <span id="confirm-title" class="modal-title">确认操作</span>
+        <button type="button" id="confirm-cancel-x" class="btn-flat btn-xs">✕</button>
+      </div>
+      <div id="confirm-msg" class="confirm-body"></div>
+      <div class="confirm-foot">
+        <button type="button" id="confirm-cancel" class="btn-flat">取消</button>
+        <button type="button" id="confirm-ok" class="btn-danger">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 0px 底部轻提示 -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
