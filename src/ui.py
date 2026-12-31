@@ -50,11 +50,13 @@ def brand():
     st.html(f'<div class="brand">{logo}<div>票审工作台<small>SMART INVOICE AUDITOR</small></div></div>')
 
 
-def mast(demo, online):
-    privacy = "视觉接口已开启" if online else "离线解析"
+def mast(demo, online, *, public=False):
+    privacy = "仅仿真数据" if public else "视觉接口已开启" if online else "离线解析"
+    subtitle = ("本页面仅使用虚构演示数据，请勿输入真实企业信息或财务数据。" if public else
+                "批量核对抬头与金额，查找重复报销，生成台账和 A4 打印稿。")
     db = "演示库" if demo else "本地台账"
     st.html(f'''<div class="mast"><div><strong>数电发票智能审核</strong>
-    <div class="aside">批量核对抬头与金额，查找重复报销，生成台账和 A4 打印稿。</div></div>
+    <div class="aside">{subtitle}</div></div>
     <div class="hbox"><span class="chip {'orange' if online else 'green'}">{icon('lock',15)}{privacy}</span>
     <span class="chip {'blue' if demo else 'gray'}">{icon('db',15)}{db}</span></div></div>''')
 

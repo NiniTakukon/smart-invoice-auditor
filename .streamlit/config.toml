@@ -1,6 +1,5 @@
 [server]
 headless = true
-address = "127.0.0.1"
 maxUploadSize = 20
 fileWatcherType = "none"
 
@@ -9,6 +8,7 @@ gatherUsageStats = false
 
 [client]
 toolbarMode = "minimal"
+showErrorDetails = "none"
 
 [theme]
 base = "light"

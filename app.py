@@ -1,4 +1,4 @@
-"""运行 streamlit run app.py。所有票据和导出均保存在当前会话内。"""
+"""公开入口固定使用内置仿真数据。本机自用请运行 local_app.py。"""
 from __future__ import annotations
 
 import os
@@ -21,10 +21,7 @@ from src.models import DEMO_BUYER, DEMO_TAX_ID, ROOT, Source, money, parse_date
 from src.parser import parse_invoice
 from src.vision import Vision
 
-st.set_page_config(page_title="数电发票智能审核 · 票审工作台", page_icon="🧾", layout="wide",
-                   initial_sidebar_state="expanded")
 state = st.session_state
-PUBLIC = os.getenv("INVOICE_DEMO_ONLY", "").lower() in {"1", "true", "yes"}
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 EDIT = {"invoice_number": "发票号码", "invoice_date": "开票日期", "buyer_name": "购方名称",
         "buyer_tax_id": "购方税号", "seller_name": "销方名称", "seller_tax_id": "销方税号",
@@ -40,7 +37,7 @@ def change_batch(files, demo, vision=None):
     state.snapshot = None
     state.jobs = {}
     state.revision = 0
-    for name in ("filter", "edit", "print_page", "keyword", "zip_selection", "delete_choice"):
+    for name in ("filter", "edit", "keyword", "demo_search", "zip_selection", "delete_choice"):
         state.pop(name, None)
 
 
@@ -57,6 +54,7 @@ def load_demo(reset=False):
     for key in ("company", "taxid", "days", "limit", "words", "allow_ai"):
         state.pop(key, None)
     if reset:
+        state.pop("layout_mode", None)
         db = demo_db()
         db.clear()
         seed_demo(db)
@@ -69,38 +67,49 @@ def leave_batch():
     change_batch([], False)
 
 
-def sidebar():
+def sidebar(public):
     with st.sidebar:
         ui.brand()
         st.button("🚀 一键加载内置演示数据", type="primary", width="stretch", on_click=load_demo,
-                  help="切换到独立演示库，替换当前批次。正式台账不受影响。")
-        if state.demo and not PUBLIC:
+                  help="重新加载 9 张仿真发票，保留本次会话的演示入库记录。")
+        if state.demo and not public:
             st.button("返回本地台账", icon=":material/arrow_back:", width="stretch", on_click=leave_batch)
         locked = state.snapshot is not None
-        ui.section("firm", "企业信息")
-        company = st.text_input("企业标准抬头", DEMO_BUYER, key="company", disabled=locked)
-        taxid = st.text_input("纳税人识别号", DEMO_TAX_ID, key="taxid", disabled=locked)
+        if public:
+            ui.section("firm", "仿真企业")
+            company, taxid = DEMO_BUYER, DEMO_TAX_ID
+            st.text(f"{company}\n{taxid}")
+        else:
+            ui.section("firm", "企业信息")
+            company = st.text_input("企业标准抬头", DEMO_BUYER, key="company", disabled=locked)
+            taxid = st.text_input("纳税人识别号", DEMO_TAX_ID, key="taxid", disabled=locked)
         ui.section("rule", "审核规则")
         days = st.slider("超期天数", 0, 365, 90, key="days", disabled=locked)
-        cap = st.text_input("单笔金额上限（元）", "2000.00", key="limit", disabled=locked)
-        words = st.text_area("敏感词（逗号分隔）", "，".join(SENSITIVE), height=86, key="words", disabled=locked)
+        if public:
+            cap = st.slider("单笔金额上限（元）", 100, 5000, 2000, 100, key="limit", disabled=locked)
+            selected = st.pills("敏感词", SENSITIVE, selection_mode="multi", default=list(SENSITIVE),
+                                key="words", disabled=locked)
+            keywords = tuple(word for word in SENSITIVE if word in selected)
+        else:
+            cap = st.text_input("单笔金额上限（元）", "2000.00", key="limit", disabled=locked)
+            words = st.text_area("敏感词（逗号分隔）", "，".join(SENSITIVE), height=86, key="words", disabled=locked)
+            keywords = tuple(dict.fromkeys(w.strip() for w in re.split("[,，、\n]", words) if w.strip()))
         ui.section("print", "A4 拼版模式")
         mode = st.segmented_control("每页张数", [2, 4], default=2, format_func=lambda m: f"{m} 合 1",
-                                    label_visibility="collapsed", width="stretch") or 2
-        vision = Vision.from_env() if not (state.demo or PUBLIC) else None
+                                    key="layout_mode", label_visibility="collapsed", width="stretch") or 2
+        vision = Vision.from_env() if not public and not state.demo else None
         if vision and vision.ready:
             enabled = st.checkbox("允许扫描件和图片发送到视觉 API", key="allow_ai", disabled=bool(state.files))
             st.caption("接口已配置。仅对接下来上传的文件生效，请先确认服务商和数据授权。")
             if not enabled:
                 vision = None
+        elif public:
+            st.html('<div class="privacy">本次会话有独立的临时台账。演示不接收上传文件，也不调用视觉模型。</div>')
         else:
             vision = None
             st.html('<div class="privacy">当前使用纯本地离线解析，已支持 XML/OFD/文本 PDF。扫描件和图片可人工补录。</div>')
-        if PUBLIC:
-            st.caption("公开演示仅开放仿真数据。")
         try:
-            rules = Rules(company, taxid, days, money(cap),
-                          tuple(dict.fromkeys(w.strip() for w in re.split("[,，、\n]", words) if w.strip())))
+            rules = Rules(company, taxid, days, money(cap), keywords)
         except ValueError as exc:
             st.error(str(exc))
             st.stop()
@@ -152,13 +161,15 @@ def editor(indexed):
             st.rerun()
 
 
-def batch_details(results):
+def batch_details(results, public):
     left, right = st.columns([4, 1], vertical_alignment="center")
     with left:
         ui.heading("审核明细", "演示批次" if state.demo else f"批次 {state.batch}")
-    if not PUBLIC:
+    if not public:
         right.button("退出演示" if state.demo else "新建批次", on_click=leave_batch, width="stretch",
                      help="清空当前工作区，不删除历史台账。")
+    else:
+        right.button("重置演示", on_click=load_demo, args=(True,), icon=":material/restart_alt:", width="stretch")
     if state.snapshot is not None:
         st.success(f"批次 {state.batch} 已入库。下方保留入库时的审核结果，仍可导出。")
     left, right = st.columns([4, 1], vertical_alignment="center")
@@ -166,7 +177,7 @@ def batch_details(results):
     status = left.segmented_control("筛选状态", list(labels), default="全部", key="filter",
                                     format_func=lambda x: f"{labels[x]}  {sum(x == '全部' or v.status == x for v in results)}",
                                     label_visibility="collapsed") or "全部"
-    editing = state.snapshot is None and right.toggle("编辑字段", key="edit")
+    editing = not public and state.snapshot is None and right.toggle("编辑字段", key="edit")
     indexed = [(i, x) for i, x in enumerate(results) if status in ("全部", x.status)]
     if not indexed:
         st.info("当前筛选条件下没有发票。")
@@ -251,55 +262,82 @@ def printing(mode):
     st.image(preview(job.pdf, page), width=800)
 
 
-def history(db):
+def history(db, public):
     ui.heading("历史查重台账", "独立演示库" if state.demo else "本机 SQLite")
     left, right = st.columns([3, 1], vertical_alignment="bottom")
-    keyword = left.text_input("发票号或销方", key="keyword", placeholder="输入部分票号或公司名称")
+    if public:
+        choices = {"": "全部演示记录"}
+        choices.update({r["invoice_number"]: f"{r['seller_name']} · {r['invoice_number']}" for r in db.search()})
+        keyword = left.selectbox("按销方与票号筛选", list(choices), format_func=choices.get, key="demo_search")
+        if keyword not in choices:
+            keyword = ""
+    else:
+        keyword = left.text_input("发票号或销方", key="keyword", placeholder="输入部分票号或公司名称")
     rows = db.search(keyword.strip())
     right.download_button("导出检索结果", export_history(rows), "历史查重台账.xlsx", XLSX,
                           width="stretch", disabled=not rows, on_click="ignore", icon=":material/download:")
     if rows:
         st.dataframe([{label: row[key] for key, label in HISTORY.items()} for row in rows],
                      width="stretch", hide_index=True)
-        with st.expander("删除单条记录", icon=":material/delete_outline:"):
-            options = {r["invoice_number"]: r["seller_name"] for r in rows}
-            number = st.selectbox("选择票号", list(options), format_func=lambda n: f"{n} · {options[n]}",
-                                  key="delete_choice")
-            sure = st.checkbox("确认永久删除此条记录", key="confirm_" + number + str(state.demo))
-            if st.button("删除所选记录", disabled=not sure):
-                db.delete(number)
-                st.rerun()
+        if not public:
+            delete_record(rows, db)
     else:
         st.info("暂无匹配记录。" if keyword else "历史台账为空，通过审核并写入后即可在这里查询。")
     st.button("一键重置演示数据", on_click=load_demo, args=(True,), icon=":material/restart_alt:",
               help="切换到演示批次并恢复一条预置历史。正式台账始终保留。")
 
 
-def main():
-    if "records" not in state:
-        if PUBLIC:
+def delete_record(rows, db):
+    with st.expander("删除单条记录", icon=":material/delete_outline:"):
+        options = {r["invoice_number"]: r["seller_name"] for r in rows}
+        number = st.selectbox("选择票号", list(options), format_func=lambda n: f"{n} · {options[n]}",
+                              key="delete_choice")
+        sure = st.checkbox("确认永久删除此条记录", key="confirm_" + number + str(state.demo))
+        if st.button("删除所选记录", disabled=not sure):
+            db.delete(number)
+            st.rerun()
+
+
+def main(*, local=False):
+    st.set_page_config(page_title="数电发票智能审核 · 票审工作台", page_icon="🧾", layout="wide",
+                       initial_sidebar_state="expanded")
+    # 权限只由入口和服务端配置决定，不能通过 URL、表单或旧会话切换。
+    public = not (local and st.get_option("server.address") in {"127.0.0.1", "::1"}
+                  and os.getenv("INVOICE_DEMO_ONLY", "0").strip() == "0")
+    if state.get("public_mode") != public:
+        state.clear()
+        state.public_mode = public
+    if public:
+        if not state.get("demo") or not state.get("records"):
             load_demo()
-        else:
+            print("Demo session started: built-in samples, temporary SQLite, uploads off, vision off.",
+                  flush=True)
+        db = demo_db()
+    else:
+        if "records" not in state:
             change_batch([], False)
+        db = demo_db() if state.demo else Ledger(ROOT / "data/invoice_ledger.db")
     ui.styles()
-    rules, mode, vision = sidebar()
-    db = demo_db() if state.demo else Ledger(ROOT / "data/invoice_ledger.db")
-    ui.mast(state.demo, bool(vision))
-    work, print_tab, past = st.tabs([":material/fact_check: 批量上传与智能审核",
+    rules, mode, vision = sidebar(public)
+    ui.mast(state.demo, bool(vision), public=public)
+    first_tab = "批量智能审核" if public else "批量上传与智能审核"
+    work, print_tab, past = st.tabs([f":material/fact_check: {first_tab}",
                                      ":material/print: A4 拼版打印预览", ":material/database: 历史查重台账库"])
     with work:
         results = state.snapshot or audit(state.records, rules, db)
         ui.metrics(results)
-        if not results:
+        if public and not results:
+            st.error("演示数据暂时不可用，请重新加载演示。")
+        elif not results:
             uploader(vision)
-        elif not batch_details(results):
+        elif not batch_details(results, public):
             exports(results, db, mode)
         else:
             st.info("保存后关闭编辑模式，即可导出与入库。")
     with print_tab:
         printing(mode)
     with past:
-        history(db)
+        history(db, public)
 
 
 if __name__ == "__main__":
