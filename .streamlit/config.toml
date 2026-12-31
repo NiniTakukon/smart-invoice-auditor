@@ -1,7 +1,8 @@
 [server]
 headless = true
 maxUploadSize = 20
-fileWatcherType = "none"
+fileWatcherType = "auto"
+folderWatchBlacklist = [".local", ".venv", "data", "output"]
 
 [browser]
 gatherUsageStats = false
