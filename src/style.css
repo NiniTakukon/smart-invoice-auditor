@@ -1,0 +1,98 @@
+[data-testid="stHeader"] {background: transparent; height:2.8rem}
+[data-testid="stMainBlockContainer"] {padding: 2.8rem 3.7% 4rem;max-width:1500px}
+[data-testid="stSidebar"] {border-right:1px solid #e1e7e9}
+[data-testid="stSidebarUserContent"] {padding:0 0 1.6rem}
+[role="tablist"] {gap:1.6rem}
+[role="tab"] p {font-size:15px;font-weight:600}
+[role="tab"] {color:#5e7681}
+[role="tab"][aria-selected=true] {color:#087668}
+[data-testid="stSidebarHeader"] {height:2.35rem;min-height:0}
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {gap:.75rem}
+[data-testid="stWidgetLabel"] p {font-size:13px;font-weight:500;color:#435964}
+.stButton button, .stDownloadButton button, .stFormSubmitButton button {font-weight:600;min-height:41px}
+.stButton button p,.stDownloadButton button p {font-size:14px}
+.stTabs [data-baseweb=tab-list] {gap:1.7rem}
+.stTabs [data-baseweb=tab] {padding:0 .15rem .75rem;height:auto;color:#657783}
+.stTabs [data-baseweb=tab] p {font-size:15px;font-weight:600}
+.stTabs [data-baseweb=tab][aria-selected=true] {color:#087668}
+.stTabs [data-baseweb=tab-panel] {padding-top:1.25rem}
+.stTabs [data-baseweb=tab-highlight] {height:3px;border-radius:3px}
+.brand,.mast,.hbox,.hrow,.subhead,.file,.empty,.paper,.card-label {display:flex;align-items:center}
+.brand {gap:12px;margin:0 0 10px;font-weight:800;font-size:21px;line-height:1.22}
+.brand small {display:block; font-size:10px;font-weight:650;color:#68808b;margin-top:4px;letter-spacing:1.25px}
+.brand svg {width:41px;height:41px}
+.subhead {gap:8px;font-size:14px;font-weight:700;border-top:1px solid #e8edef;padding-top:16px;margin:5px 0 0}
+.subhead svg {color:#128071}
+.mast,.hrow,.card-label {justify-content:space-between; gap:12px}
+.mast {flex-wrap:wrap;margin-bottom:10px}
+.mast strong {font-size:clamp(23px,2vw,32px);letter-spacing:.4px;font-weight:750}
+.mast .aside,.hint {font-size:13px;color:#697d88;line-height:1.65}
+.mast .aside {margin-top:5px}
+.hbox {gap:9px;flex-wrap:wrap}
+.chip,.badge {border-radius:6px;display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;white-space:nowrap;padding:4px 9px;line-height:1.55}
+.chip {border-radius:30px;padding:6px 11px}
+.green {color:#097565;background:#dff5ed}
+.blue {color:#335ea5;background:#e8f0fc}
+.orange {color:#9b5b0d;background:#fff1d6}
+.red {color:#b74145;background:#ffebea}
+.gray {color:#576f80;background:#edf2f6}
+.cards {display:grid;grid-template-columns:1fr 1.32fr 1fr 1.1fr;gap:15px}
+.kpi,.paper,.frame {background:#fff;border-radius:14px;border:1px solid #e0e7eb;box-shadow:0 2px 3px #29415603}
+.kpi {padding:17px 19px 16px;min-width:0}
+.card-label {color:#556c77;font-size:13px;font-weight:550;gap:3px}
+.card-label i {width:32px;height:32px;display:grid;place-items:center;border-radius:10px}
+.value {font:650 clamp(23px,2.15vw,34px)/1.2 "Segoe UI",sans-serif;margin:8px 0 4px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.value small {color:#71838d;font-size:19px;margin:0 5px 0 1px;font-weight:500}
+.kpi .hint {font-size:12px}
+.kpi:nth-child(3) .value {color:#087668}
+.kpi:nth-child(4) .value {color:#b74145}
+.kpi:nth-child(4) .value span {color:#b36c17}
+.heading {font-size:18px;font-weight:700;margin:6px 0 1px}
+.heading span {font-weight:400;color:#72838e;font-size:13px;margin-left:12px}
+[data-testid="stFileUploaderDropzone"] {background:#fff;border:1.5px dashed #95bdb7;border-radius:14px;min-height:155px;padding:24px 4%;align-items:center;justify-content:center;gap:28px}
+[data-testid="stFileUploaderDropzone"] > span {align-self:center;order:1}
+[data-testid="stFileUploaderDropzone"]:hover {background:#f4fcfa;border-color:#087668}
+[data-testid="stFileUploaderDropzone"] button {color:#087668;border:1px solid #99c9c1;background:#ecf8f5;min-width:112px}
+[data-testid="stFileUploaderDropzone"] button * {font-size:0}
+[data-testid="stFileUploaderDropzone"] button::after {content:"选择文件";font-size:14px;font-weight:600}
+[data-testid="stFileUploaderDropzoneInstructions"] span:not([data-testid="stIconMaterial"]),[data-testid="stFileUploaderDropzoneInstructions"] small {font-size:0}
+[data-testid="stFileUploaderDropzoneInstructions"] span:not([data-testid="stIconMaterial"])::after {content:"拖拽发票至此，支持一次上传多份";font-size:16px;font-weight:600}
+[data-testid="stFileUploaderDropzoneInstructions"] {flex:0 1 auto;display:flex;flex-direction:column;align-items:flex-start;gap:3px;align-self:center}
+[data-testid="stFileUploaderDropzoneInstructions"] small {display:none}
+[data-testid="stFileUploaderDropzoneInstructions"]::after {content:"PDF、XML、OFD、PNG、JPG　·　每份不超过 20 MB";font-size:13px;color:#627a85}
+.paper {padding:20px;gap:15px;flex:1;align-self:stretch}
+.paper b {display:block;font-size:15px;margin-bottom:4px}
+.paper svg {flex-shrink:0}
+.frame {overflow:auto;max-height:600px}
+.frame table {border-collapse:collapse;width:100%;text-align:left;font-size:13px;color:#28404d}
+.frame table tr,.frame table td,.frame table th {border:0}
+.frame table td,.frame table th {padding:12px 13px;border-bottom:1px solid #ebeff1;vertical-align:middle}
+.frame table tr:last-child td {border-bottom:0}
+.frame table th {color:#59707d;white-space:nowrap;position:sticky;top:0;background:#f9fbfc;font-weight:600;z-index:1}
+.frame table tr:hover td {background:#f6fbfa}
+.frame .cell {min-width:125px;overflow-wrap:anywhere}
+.frame .reason {min-width:160px;max-width:310px;overflow-wrap:anywhere}
+.frame .total {white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums;font-weight:650}
+.frame .file {gap:9px;min-width:136px}
+.file i {font-size:10px;width:34px;flex-shrink:0;text-align:center;font-weight:750;font-style:normal;padding:7px 0;border-radius:6px}
+.frame small {display:block;color:#6e828e;font-size:12px;white-space:nowrap}
+.frame .number {color:#637987;font-size:12px;font-variant-numeric:tabular-nums}
+.empty {flex-direction:column;gap:8px;text-align:center;padding:60px 18px}
+.empty b {font-size:18px}
+.privacy {padding:12px 13px;border-radius:10px;background:#f2f8f7;color:#497169;font-size:12px;line-height:1.75}
+@media(max-width:1080px) {
+ .cards {grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+ .paper {min-width:190px;padding:15px}
+ .kpi {padding:12px}
+ .stTabs [data-baseweb=tab-list] {gap:1rem}
+}
+@media(max-width:600px) {
+ [data-testid="stMainBlockContainer"] {padding:3.8rem 1rem 3rem}
+ .mast strong {font-size:22px}
+ .card-label i {width:23px;height:23px}
+ .value {font-size:22px}
+ .paper {min-width:100%}
+ .stTabs [data-baseweb=tab] p {font-size:13px}
+ .stTabs [data-baseweb=tab-list] {gap:.65rem}
+ [data-testid="stFileUploaderDropzone"] {display:flex;flex-direction:column;gap:15px}
+}
