@@ -68,7 +68,7 @@ class Vision:
 
 
 def image_png(data: bytes, limit: int = 3500) -> bytes:
-    with Image.open(io.BytesIO(data), formats=("PNG", "JPEG")) as im:
+    with Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "BMP", "WEBP")) as im:
         if im.width * im.height > 32_000_000:
             raise ValueError("图片超过 3200 万像素")
         im.thumbnail((limit, limit))

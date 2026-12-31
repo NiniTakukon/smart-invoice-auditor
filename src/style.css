@@ -59,7 +59,7 @@
 [data-testid="stFileUploaderDropzoneInstructions"] span:not([data-testid="stIconMaterial"])::after {content:"拖拽发票至此，支持一次上传多份";font-size:16px;font-weight:600}
 [data-testid="stFileUploaderDropzoneInstructions"] {flex:0 1 auto;display:flex;flex-direction:column;align-items:flex-start;gap:3px;align-self:center}
 [data-testid="stFileUploaderDropzoneInstructions"] small {display:none}
-[data-testid="stFileUploaderDropzoneInstructions"]::after {content:"PDF、XML、OFD、PNG、JPG　·　每份不超过 20 MB";font-size:13px;color:#627a85}
+[data-testid="stFileUploaderDropzoneInstructions"]::after {content:"PDF、XML、OFD、PNG、JPG、BMP、WebP　·　每份不超过 20 MB";font-size:13px;color:#627a85}
 .paper {padding:20px;gap:15px;flex:1;align-self:stretch}
 .paper b {display:block;font-size:15px;margin-bottom:4px}
 .paper svg {flex-shrink:0}
@@ -69,7 +69,16 @@
 .frame table td,.frame table th {padding:12px 13px;border-bottom:1px solid #ebeff1;vertical-align:middle}
 .frame table tr:last-child td {border-bottom:0}
 .frame table th {color:#59707d;white-space:nowrap;position:sticky;top:0;background:#f9fbfc;font-weight:600;z-index:1}
-.frame table tr:hover td {background:#f6fbfa}
+.frame .day td {background:#edf2f6;padding:8px 14px}
+.day div {display:flex;align-items:baseline;gap:14px;color:#596f7e;font-size:12px}
+.day strong,.day b {font-size:14px;color:#234154;font-variant-numeric:tabular-nums}
+.day span:last-child {margin-left:auto}
+.frame .green-row {background:#f7fdfa;box-shadow:inset 3px 0 #3fac88}
+.frame .orange-row {background:#fffaf1;box-shadow:inset 3px 0 #e7ab3a}
+.frame .red-row {background:#fff6f6;box-shadow:inset 3px 0 #d76665}
+.frame table .invoice:hover td {background:#215d740a}
+.frame .total small {font-weight:400}
+.frame .reason {line-height:1.6}
 .frame .cell {min-width:125px;overflow-wrap:anywhere}
 .frame .reason {min-width:160px;max-width:310px;overflow-wrap:anywhere}
 .frame .total {white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums;font-weight:650}

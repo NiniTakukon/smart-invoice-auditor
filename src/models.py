@@ -64,3 +64,10 @@ class InvoiceRecord:
 class Source:
     name: str
     data: bytes
+
+
+def issue_order(records: list[InvoiceRecord]) -> list[int]:
+    """最新开票日优先，同日保持导入顺序，缺少日期的记录放在最后。"""
+    return sorted(range(len(records)), key=lambda i: (
+        records[i].invoice_date is not None, records[i].invoice_date or date.min
+    ), reverse=True)

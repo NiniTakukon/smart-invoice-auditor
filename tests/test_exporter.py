@@ -22,7 +22,15 @@ def test_excel_structure_and_totals(results):
     assert detail["E2"].data_type == "s" and detail["E2"].value == results[0].record.invoice_number
     assert "#,##0.00" in detail["N2"].number_format and detail["N2"].data_type == "n"
     for i in range(2, 11):
-        assert detail[f"B{i}"].fill.fgColor.rgb.endswith(COLORS[results[i - 2].status])
+        source = results[detail[f"A{i}"].value - 1]
+        assert detail[f"B{i}"].fill.fgColor.rgb.endswith(COLORS[source.status])
+        assert detail[f"D{i}"].value == source.record.file_name
+    for sheet in (detail, issues):
+        dates = [row[5] for row in list(sheet.values)[1:-1]]
+        assert dates == sorted(dates, reverse=True)
+        for i in range(3, sheet.max_row):
+            if sheet[f"F{i}"].value != sheet[f"F{i-1}"].value:
+                assert sheet[f"F{i}"].border.top.style == "medium"
     assert Decimal(str(detail["N11"].value)) == Decimal("5748.40")
     assert Decimal(str(issues["N8"].value)) == Decimal("4777.40")
     assert by_seller["B9"].value == 9 and by_seller["C9"].value == detail["N11"].value
@@ -30,6 +38,17 @@ def test_excel_structure_and_totals(results):
     for col in "LMN":
         assert Decimal(str(detail[f"{col}11"].value)) == sum(
             Decimal(str(detail[f"{col}{i}"].value)) for i in range(2, 11))
+
+
+def test_unknown_dates_last_stable_and_no_mutation(results):
+    results[0].record.invoice_date = None
+    results[2].record.invoice_date = None
+    original = [x.record.file_name for x in results]
+    detail = load_workbook(io.BytesIO(export_excel(results))).worksheets[0]
+    numbers = [row[0] for row in list(detail.values)[1:-1]]
+    assert numbers == [4, 7, 2, 5, 8, 9, 6, 1, 3]
+    assert [x.record.file_name for x in results] == original
+    assert str(detail["N11"].value) == "5748.4"
 
 
 def test_formula_like_input_and_history(results, ledger):

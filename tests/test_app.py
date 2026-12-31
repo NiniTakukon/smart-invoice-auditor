@@ -5,7 +5,7 @@ import requests
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
-from src import models
+from src import models, ocr
 from src.auditor import PASS, REJECT, Rules, audit
 from src.db import Ledger
 from src.vision import Vision
@@ -65,6 +65,8 @@ def demo_only(tmp_path, monkeypatch):
     monkeypatch.setattr(Ledger, "__init__", guarded)
     monkeypatch.setattr(Vision, "from_env", forbidden)
     monkeypatch.setattr(Vision, "read", forbidden)
+    monkeypatch.setattr(ocr, "recognize", forbidden)
+    monkeypatch.setattr(ocr, "available", forbidden)
     monkeypatch.setattr(requests.sessions.Session, "request", forbidden)
     monkeypatch.setattr(st, "file_uploader", forbidden)
     monkeypatch.setattr(st, "data_editor", forbidden)

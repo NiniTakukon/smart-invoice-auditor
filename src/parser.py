@@ -9,6 +9,7 @@ from threading import RLock
 import fitz
 import pdfplumber
 
+from . import ocr
 from .models import InvoiceRecord, money, parse_date
 from .native import parse_ofd, parse_xml
 from .vision import Vision
@@ -66,7 +67,7 @@ def text_fields(text: str) -> dict:
         if item and "合计" not in item:
             items = [re.split(r"\s{2,}|\s+\d", item)[0]]
     fields["item_summary"] = "、".join(dict.fromkeys(
-        re.split(r"\s+\d+(?:\.\d+)?%", i)[0].strip() for i in items))
+        re.split(r"\s+\d+(?:\.\d+)?\s*%", i)[0].strip() for i in items))
     for attr, label in (
         ("amount_excl_tax", r"不含税金额|金额合计|合计金额"),
         ("tax_amount", r"合计税额|税额合计|税额(?=[ \t]*(?::|[¥￥0-9]))"),
@@ -81,7 +82,7 @@ def text_fields(text: str) -> dict:
     return {k: v for k, v in fields.items() if v}
 
 
-def _pdf(data: bytes, want_image: bool) -> tuple[dict, str, bytes | None, int]:
+def _pdf(data: bytes) -> tuple[dict, str, int]:
     with PDF_LOCK, fitz.open(stream=data, filetype="pdf") as doc:
         if doc.needs_pass or not 1 <= len(doc) <= 40:
             raise ValueError("加密、空文件或页数超限")
@@ -97,12 +98,14 @@ def _pdf(data: bytes, want_image: bool) -> tuple[dict, str, bytes | None, int]:
                 other = text_fields(layout)
                 if len(other) > len(fields):
                     text, fields = layout, other
-        image = None
-        if not text.strip() and want_image:
-            page = doc[0]
-            scale = 2200 / max(page.rect.width, page.rect.height)
-            image = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False).tobytes("png")
-        return fields, text, image, len(doc)
+        return fields, text, len(doc)
+
+
+def _scan_page(data: bytes, page_index: int) -> bytes:
+    with PDF_LOCK, fitz.open(stream=data, filetype="pdf") as doc:
+        page = doc[page_index]
+        scale = min(2.8, 2000 / max(page.rect.width, page.rect.height))
+        return page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False).tobytes("png")
 
 
 def _record(name: str, ext: str, method: str, values: dict, text: str) -> InvoiceRecord:
@@ -128,24 +131,43 @@ def parse_invoice(file_name: str, data: bytes, vision: Vision | None = None) -> 
             return _record(file_name, ext, "OFD", {**text_fields(text), **fields}, text or str(fields))
         pages = 1
         if ext == "PDF":
-            fields, text, image, pages = _pdf(data, bool(vision and vision.ready))
+            fields, text, pages = _pdf(data)
             if text.strip():
                 result = _record(file_name, ext, "PDF文本", fields, text)
                 if pages > 1:
                     result.needs_confirmation = True
                     result.notice = "多页 PDF，请核对是否只有一张发票及总金额"
                 return result
-        elif ext in ("PNG", "JPG", "JPEG"):
-            image = data
-        else:
+        elif ext not in ("PNG", "JPG", "JPEG", "BMP", "WEBP"):
             raise ValueError("不支持此格式")
     except Exception:
         manual.notice = "文件损坏、受保护、超限或含冲突信息，请检查原件并人工补录"
         return manual
-    if not (vision and vision.ready and image):
-        manual.notice = "扫描件或图片未启用视觉识别，请按原件人工补录"
+    if not (vision and vision.ready):
+        if not ocr.available():
+            manual.notice = "本机未安装离线 OCR，请安装 requirements-local.txt 或按原件人工补录"
+            return manual
+        try:
+            text = "\n".join(ocr.recognize(_scan_page(data, i) if ext == "PDF" else data)
+                             for i in range(pages))
+            manual.raw_text_snippet = text[:1600]
+            if not text.strip():
+                manual.notice = "OCR 未读到清晰文字，请换清晰原件或人工补录"
+                return manual
+            fields = text_fields(text)
+            result = _record(file_name, ext, "本地OCR", fields, text)
+            result.needs_confirmation = True
+            result.notice = ("多页扫描件，请核对是否为同一张发票及全部金额" if pages > 1
+                             else "OCR 待核对，请对照原件确认票号、税号和金额")
+            return result
+        except ValueError as exc:
+            manual.notice = ("发现多个发票号码，请按票拆分后重新导入" if "多个票号" in str(exc)
+                             else "OCR 无法读取此原件，请检查图片或人工补录")
+        except Exception:
+            manual.notice = "本地 OCR 未能完成，请检查离线依赖或人工补录"
         return manual
     try:
+        image = _scan_page(data, 0) if ext == "PDF" else data
         fields = vision.read(image)
         result = _record(file_name, ext, "视觉AI", fields, str(fields))
         result.needs_confirmation = True

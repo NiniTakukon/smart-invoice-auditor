@@ -13,11 +13,11 @@ from uuid import uuid4
 import streamlit as st
 
 from scripts.generate_samples import samples, seed_demo
-from src import ui
+from src import ocr, ui
 from src.auditor import PASS, REJECT, WARN, SENSITIVE, Rules, audit
 from src.db import Ledger
 from src.exporter import HISTORY, export_a4, export_excel, export_history, export_zip, preview
-from src.models import DEMO_BUYER, DEMO_TAX_ID, ROOT, Source, money, parse_date
+from src.models import DEMO_BUYER, DEMO_TAX_ID, ROOT, Source, issue_order, money, parse_date
 from src.parser import parse_invoice
 from src.vision import Vision
 
@@ -29,15 +29,15 @@ EDIT = {"invoice_number": "发票号码", "invoice_date": "开票日期", "buyer
         "total_amount": "价税合计"}
 
 
-def change_batch(files, demo, vision=None):
+def change_batch(files, demo, *, records=None):
     state.demo = demo
     state.files = files
-    state.records = [parse_invoice(f.name, f.data, vision) for f in files]
+    state.records = records if records is not None else [parse_invoice(f.name, f.data) for f in files]
     state.batch = datetime.now().strftime("%Y%m%d-") + uuid4().hex[:8]
     state.snapshot = None
     state.jobs = {}
     state.revision = 0
-    for name in ("filter", "edit", "keyword", "demo_search", "zip_selection", "delete_choice"):
+    for name in ("filter", "edit", "keyword", "demo_search", "zip_selection", "delete_choice", "original"):
         state.pop(name, None)
 
 
@@ -65,6 +65,14 @@ def leave_batch():
     if state.demo:
         state.update(state.get("saved_config", {}))
     change_batch([], False)
+
+
+def remove_one(index):
+    if state.public_mode or state.demo or state.snapshot is not None:
+        return
+    files, records = state.files.copy(), state.records.copy()
+    del files[index], records[index]
+    change_batch(files, False, records=records)
 
 
 def sidebar(public):
@@ -99,15 +107,18 @@ def sidebar(public):
                                     key="layout_mode", label_visibility="collapsed", width="stretch") or 2
         vision = Vision.from_env() if not public and not state.demo else None
         if vision and vision.ready:
-            enabled = st.checkbox("允许扫描件和图片发送到视觉 API", key="allow_ai", disabled=bool(state.files))
-            st.caption("接口已配置。仅对接下来上传的文件生效，请先确认服务商和数据授权。")
+            enabled = st.checkbox("改用视觉 API，允许发送扫描件或图片", key="allow_ai", disabled=bool(state.files))
+            st.caption("开启后，本批图片与扫描件将发给所配置的服务商。请先确认数据授权。")
             if not enabled:
                 vision = None
         elif public:
             st.html('<div class="privacy">本次会话有独立的临时台账。演示不接收上传文件，也不调用视觉模型。</div>')
-        else:
+        if not public and not (vision and vision.ready):
             vision = None
-            st.html('<div class="privacy">当前使用纯本地离线解析，已支持 XML/OFD/文本 PDF。扫描件和图片可人工补录。</div>')
+            if ocr.available():
+                st.html('<div class="privacy">已启用本地 OCR。图片和扫描件在本机识别，XML、OFD 和文本 PDF 直接提取原始字段。</div>')
+            else:
+                st.caption("原生解析已启用。扫描件可人工补录，安装 requirements-local.txt 可启用本地 OCR。")
         try:
             rules = Rules(company, taxid, days, money(cap), keywords)
         except ValueError as exc:
@@ -117,17 +128,25 @@ def sidebar(public):
 
 
 def uploader(vision):
-    ui.heading("上传发票", "每个文件对应一张发票")
-    uploads = st.file_uploader("拖拽或选择发票", type=["pdf", "xml", "ofd", "png", "jpg", "jpeg"],
-                               accept_multiple_files=True, label_visibility="collapsed", key=state.batch)
+    if state.public_mode or state.demo or state.snapshot is not None:
+        return
+    uploads = st.file_uploader("批量导入发票", type=["pdf", "xml", "ofd", "png", "jpg", "jpeg", "bmp", "webp"],
+                               accept_multiple_files=True, label_visibility="collapsed", key="upload-" + state.batch)
     if uploads:
-        if len(uploads) > 100 or sum(f.size for f in uploads) > 100 * 1024**2:
+        size = sum(len(f.data) for f in state.files) + sum(f.size for f in uploads)
+        if len(uploads) + len(state.files) > 100 or size > 100 * 1024**2:
             st.error("单批最多 100 个文件、合计 100 MB，请分批上传。")
             return
-        with st.spinner("正在提取发票字段并查询历史台账…"):
-            change_batch([Source(f.name, f.getvalue()) for f in uploads], False, vision)
+        progress = st.progress(0, text="准备识别…")
+        sources, records = state.files.copy(), state.records.copy()
+        for i, f in enumerate(uploads, 1):
+            progress.progress((i - 1) * 100 // len(uploads), text=f"正在识别第 {i} / {len(uploads)} 份发票")
+            source = Source(f.name, f.getvalue())
+            sources.append(source)
+            records.append(parse_invoice(source.name, source.data, vision))
+        progress.progress(100, text="正在审核…")
+        change_batch(sources, False, records=records)
         st.rerun()
-    ui.outputs()
 
 
 def editor(indexed):
@@ -142,7 +161,7 @@ def editor(indexed):
             **{label: st.column_config.TextColumn(width=190 if "号" in label or "名称" in label else 120)
                for label in EDIT.values()},
             "文件": st.column_config.TextColumn(pinned=True, width=165),
-            "已核对": st.column_config.CheckboxColumn(help="确认已对照原件核对视觉识别或多页结果")},
+            "已核对": st.column_config.CheckboxColumn(help="确认已对照原件核对 OCR、视觉识别或多页结果")},
             column_order=["文件", "已核对", *EDIT.values()], disabled=["文件"], hide_index=True,
             key=f"editor-{state.batch}-{state.revision}-{state['filter']}", width="stretch")
         if st.form_submit_button("保存修改并重新审核", icon=":material/refresh:", type="primary"):
@@ -154,10 +173,13 @@ def editor(indexed):
                 for field in ("amount_excl_tax", "tax_amount", "total_amount"):
                     values[field] = money(values[field])
                 confirm = result.record.needs_confirmation and not new["已核对"]
-                state.records[idx] = replace(result.record, **values, parse_method="人工",
+                changed = any(new[label] != old[label] for label in EDIT.values())
+                state.records[idx] = replace(result.record, **values,
+                                             parse_method="人工" if changed else result.record.parse_method,
                                              notice=result.record.notice if confirm else "",
                                              needs_confirmation=confirm)
             state.revision += 1
+            state.jobs = {}
             st.rerun()
 
 
@@ -178,7 +200,7 @@ def batch_details(results, public):
                                     format_func=lambda x: f"{labels[x]}  {sum(x == '全部' or v.status == x for v in results)}",
                                     label_visibility="collapsed") or "全部"
     editing = not public and state.snapshot is None and right.toggle("编辑字段", key="edit")
-    indexed = [(i, x) for i, x in enumerate(results) if status in ("全部", x.status)]
+    indexed = [(i, results[i]) for i in issue_order(state.records) if status in ("全部", results[i].status)]
     if not indexed:
         st.info("当前筛选条件下没有发票。")
     else:
@@ -186,45 +208,50 @@ def batch_details(results, public):
             editor(indexed)
         else:
             ui.table(indexed)
-        for _, x in indexed:
-            if x.record.notice:
-                st.warning(f"{x.record.file_name} · {x.record.notice}")
-        with st.expander("核对原始字段与提取文本", icon=":material/find_in_page:"):
+        if any(x.record.needs_confirmation for _, x in indexed):
+            st.caption("识别结果需核对。请对照下方原件，在「编辑字段」中勾选相应发票的「已核对」并保存。")
+        with st.expander("核对发票原件与识别结果", icon=":material/find_in_page:", expanded=bool(editing)):
             choices = {i: f"{i+1:02d}  {x.record.file_name}" for i, x in indexed}
-            index = st.selectbox("选择票据", list(choices), format_func=choices.get)
+            index = st.selectbox("选择票据", list(choices), format_func=choices.get, key="original")
             r = state.records[index]
-            st.text("\n".join(f"{label}　{getattr(r, k) if getattr(r, k) is not None else '—'}"
-                              for k, label in EDIT.items()))
-            if r.raw_text_snippet:
-                st.code(r.raw_text_snippet, language=None, wrap_lines=True)
-            if r.file_type in ("PNG", "JPG", "JPEG", "PDF"):
+            if r.notice:
+                st.info(r.notice)
+            viewable = r.file_type in ("PNG", "JPG", "JPEG", "BMP", "WEBP", "PDF")
+            left, right = st.columns([2, 3]) if viewable else (st.container(), None)
+            left.text("\n".join(f"{label}　{getattr(r, k) if getattr(r, k) is not None else '—'}"
+                                for k, label in EDIT.items()))
+            if right is not None:
                 try:
                     src = state.files[index]
                     if r.file_type == "PDF":
-                        st.image(preview(src.data), width="stretch")
+                        right.image(preview(src.data), width="stretch")
                     else:
                         from src.vision import image_png
-                        st.image(image_png(src.data, 1600), width="stretch")
+                        right.image(image_png(src.data, 1600), width="stretch")
                 except Exception:
-                    st.caption("原件预览不可用，请在本机核对源文件。")
+                    right.caption("原件预览不可用，请在本机核对源文件。")
+            if not public and not state.demo and state.snapshot is None and not editing:
+                left.button("从批次移除此票", icon=":material/remove_circle_outline:", on_click=remove_one,
+                            args=(index,), help="仅移出当前批次，不删除磁盘上的原文件。")
+            if r.raw_text_snippet:
+                st.code(r.raw_text_snippet, language=None, wrap_lines=True)
     return editing
 
 
 def print_job(mode):
     if mode not in state.jobs:
-        state.jobs = {mode: export_a4(state.files, mode)}
+        ordered = [state.files[i] for i in issue_order(state.records)]
+        state.jobs = {mode: export_a4(ordered, mode)}
     return state.jobs[mode]
 
 
 def exports(results, ledger, mode):
     job = print_job(mode)
     passed = [x.record for x in results if x.status == PASS]
-    ui.heading("导出与入库", "按整个批次处理，不受上方筛选影响")
+    ui.heading("归档与入库", "按整个批次处理，不受上方筛选影响")
     only = st.radio("ZIP 归档范围", ["仅打包通过项", "全部打包"], key="zip_selection", horizontal=True,
                     label_visibility="collapsed") == "仅打包通过项"
-    a, b, c = st.columns(3)
-    a.download_button("Excel 审核台账", export_excel(results), "报销审核汇总台账.xlsx", XLSX,
-                      width="stretch", on_click="ignore", icon=":material/table_view:")
+    b, c = st.columns(2)
     b.download_button("ZIP 发票归档包", export_zip(results, state.files, only), "发票归档包.zip",
                       "application/zip", width="stretch", disabled=only and not passed, on_click="ignore",
                       icon=":material/folder_zip:")
@@ -273,7 +300,7 @@ def history(db, public):
             keyword = ""
     else:
         keyword = left.text_input("发票号或销方", key="keyword", placeholder="输入部分票号或公司名称")
-    rows = db.search(keyword.strip())
+    rows = sorted(db.search(keyword.strip()), key=lambda row: row["invoice_date"], reverse=True)
     right.download_button("导出检索结果", export_history(rows), "历史查重台账.xlsx", XLSX,
                           width="stretch", disabled=not rows, on_click="ignore", icon=":material/download:")
     if rows:
@@ -319,21 +346,35 @@ def main(*, local=False):
         db = demo_db() if state.demo else Ledger(ROOT / "data/invoice_ledger.db")
     ui.styles()
     rules, mode, vision = sidebar(public)
-    ui.mast(state.demo, bool(vision), public=public)
+    results = state.snapshot or audit(state.records, rules, db)
+    title, excel = st.columns([4, 1], vertical_alignment="center")
+    with title:
+        ui.mast(state.demo, bool(vision), public=public)
+    blocked = not results or bool(state.get("edit"))
+    excel.download_button("导出 Excel 台账", b"" if blocked else export_excel(results),
+                          "报销审核汇总台账.xlsx", XLSX, type="primary", width="stretch",
+                          icon=":material/download:", on_click="ignore", disabled=blocked,
+                          help="保存修改并关闭编辑后导出" if state.get("edit") else
+                               "按开票日从新到旧导出整个批次，含异常清单和销方汇总")
     first_tab = "批量智能审核" if public else "批量上传与智能审核"
     work, print_tab, past = st.tabs([f":material/fact_check: {first_tab}",
                                      ":material/print: A4 拼版打印预览", ":material/database: 历史查重台账库"])
     with work:
-        results = state.snapshot or audit(state.records, rules, db)
         ui.metrics(results)
         if public and not results:
             st.error("演示数据暂时不可用，请重新加载演示。")
         elif not results:
+            ui.heading("批量导入发票", "每个文件一张发票，支持图片及扫描 PDF")
             uploader(vision)
-        elif not batch_details(results, public):
-            exports(results, db, mode)
+            ui.outputs()
         else:
-            st.info("保存后关闭编辑模式，即可导出与入库。")
+            if not public and not state.demo and state.snapshot is None and not state.get("edit"):
+                with st.expander("继续添加发票", icon=":material/add_circle_outline:"):
+                    uploader(vision)
+            if not batch_details(results, public):
+                exports(results, db, mode)
+            else:
+                st.info("保存后关闭编辑模式，即可导出与入库。")
     with print_tab:
         printing(mode)
     with past:

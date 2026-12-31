@@ -101,6 +101,7 @@ def mock_config(valid):
 
 
 def test_no_network_for_native_or_unconfigured(monkeypatch, png, sources):
+    monkeypatch.setattr("src.ocr.available", lambda: False)
     def forbid(*args, **kwargs):
         pytest.fail("不应调用网络")
     monkeypatch.setattr(requests, "post", forbid)
@@ -113,7 +114,8 @@ def test_no_network_for_native_or_unconfigured(monkeypatch, png, sources):
         assert parse_invoice("b.pdf", doc.tobytes(), config).parse_method == "PDF文本"
 
 
-def test_scan_and_picture_mock(png, valid):
+def test_scan_and_picture_mock(png, valid, monkeypatch):
+    monkeypatch.setattr("src.ocr.available", lambda: False)
     with fitz.open() as doc:
         page = doc.new_page()
         page.insert_image(page.rect, stream=png)

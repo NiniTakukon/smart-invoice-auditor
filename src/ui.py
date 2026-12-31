@@ -2,6 +2,7 @@
 import base64
 from collections import Counter
 from html import escape
+from itertools import groupby
 from pathlib import Path
 
 import streamlit as st
@@ -53,7 +54,7 @@ def brand():
 def mast(demo, online, *, public=False):
     privacy = "仅仿真数据" if public else "视觉接口已开启" if online else "离线解析"
     subtitle = ("本页面仅使用虚构演示数据，请勿输入真实企业信息或财务数据。" if public else
-                "批量核对抬头与金额，查找重复报销，生成台账和 A4 打印稿。")
+                "批量识别票据，核对金额与重复项，按开票日导出台账。")
     db = "演示库" if demo else "本地台账"
     st.html(f'''<div class="mast"><div><strong>数电发票智能审核</strong>
     <div class="aside">{subtitle}</div></div>
@@ -102,21 +103,40 @@ def metrics(results):
     st.html(f'<div class="cards">{html}</div>')
 
 
+def _cash(amount):
+    return f"¥{amount:,.2f}" if amount is not None else "—"
+
+
+def _row(index, result):
+    r = result.record
+    style = {PASS: "green", WARN: "orange", REJECT: "red"}[result.status]
+    kind = {"PDF": "red", "OFD": "blue", "XML": "green"}.get(r.file_type, "gray")
+    reasons = result.reasons.copy()
+    if r.notice and r.notice not in reasons:
+        reasons.insert(0, r.notice)
+    reason = " · ".join(reasons) or "—"
+    return f'''<tr class="invoice {style}-row"><td class="number">{index+1:02d}</td>
+    <td class="cell"><div class="file"><i class="{kind}">{escape(r.file_type)}</i>
+    <div>{escape(r.file_name)}<small>{escape(r.parse_method)}</small></div></div></td>
+    <td><span class="badge {style}">{result.status.split()[1]}</span></td>
+    <td class="cell">{escape(r.seller_name or '—')}<small>{escape(r.invoice_number or '待补票号')}</small></td>
+    <td class="total">{_cash(r.amount_excl_tax)}<small>税额 {_cash(r.tax_amount)}</small></td>
+    <td class="total">{_cash(r.total_amount)}</td><td class="reason">{escape(reason)}</td></tr>'''
+
+
 def table(indexed):
     rows = []
-    for index, result in indexed:
-        r = result.record
-        style = {PASS: "green", WARN: "orange", REJECT: "red"}[result.status]
-        badge = result.status.split()[1]
-        kind = {"PDF": "red", "OFD": "blue", "XML": "green"}.get(r.file_type, "gray")
-        amount = f"¥{r.total_amount:,.2f}" if r.total_amount is not None else "—"
-        reason = " · ".join(result.reasons) or "—"
-        rows.append(f'''<tr><td class="number">{index+1:02d}</td>
-        <td class="cell"><div class="file"><i class="{kind}">{escape(r.file_type)}</i>
-        <div>{escape(r.file_name)}<small>{escape(r.parse_method)} · {r.invoice_date or '待补日期'}</small></div></div></td>
-        <td><span class="badge {style}">{badge}</span></td>
-        <td class="cell">{escape(r.seller_name or '—')}<small>{escape(r.invoice_number or '待补票号')}</small></td>
-        <td class="total">{amount}</td><td class="reason">{escape(reason)}</td></tr>''')
-    st.html('''<div class="frame"><table><thead><tr><th>#</th><th>文件 / 开票日期</th>
-        <th>审核状态</th><th>销方 / 发票号码</th><th class="total">价税合计</th>
-        <th>审核原因</th></tr></thead><tbody>''' + "".join(rows) + "</tbody></table></div>")
+    for day, members in groupby(indexed, key=lambda pair: pair[1].record.invoice_date):
+        members = list(members)
+        amounts = [x.record.total_amount for _, x in members if x.record.total_amount is not None]
+        missing = len(members) - len(amounts)
+        note = f" · {missing} 张缺少合计" if missing else ""
+        subtotal = _cash(sum(amounts, ZERO)) if amounts else "—"
+        rows.append(f'''<tr class="day"><td colspan="7"><div>
+            <strong>{day or "待补开票日"}</strong><span>{len(members)} 张{note}</span>
+            <span>价税小计 <b>{subtotal}</b></span></div></td></tr>''')
+        rows.extend(_row(i, x) for i, x in members)
+    st.html('''<div class="frame"><table><thead><tr><th>序号</th><th>文件 / 识别方式</th>
+        <th>审核状态</th><th>销方 / 发票号码</th><th class="total">金额 / 税额</th>
+        <th class="total">价税合计</th><th>审核原因</th></tr></thead><tbody>'''
+            + "".join(rows) + "</tbody></table></div>")
